@@ -10,7 +10,7 @@ import { ERROR_PATTERN } from './tool-context.mjs';
 import { assertVerificationPlanDigest, canonicalVerificationPlanJson, resolveVerificationPlan } from './verification-plan.mjs';
 import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
-import { extname, join, relative, resolve, sep } from 'node:path';
+import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 
 function verificationPlanOptions(plan, project = plan.project, outputPath = plan.outputPath) {
   const historicalRetention = resolve(project) === resolve(plan.project)
@@ -75,8 +75,8 @@ const GODOT_IMPORT_EXTENSIONS = new Set([
   '.dae', '.gltf', '.glb', '.blend', '.obj', '.fbx', '.csv', '.po', '.mo',
 ]);
 
-export function verificationImportableAssetCount(root) {
-  let importableAssets = 0;
+function importableAssetState(root) {
+  const assets = new Map();
   const visit = (directory) => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       const path = join(directory, entry.name);
@@ -86,12 +86,17 @@ export function verificationImportableAssetCount(root) {
         continue;
       }
       if (entry.isFile() && !entry.name.endsWith('.import') && GODOT_IMPORT_EXTENSIONS.has(extname(entry.name).toLowerCase())) {
-        importableAssets += 1;
+        const metadata = lstatSync(path);
+        assets.set(path, { mtimeMs: metadata.mtimeMs, sha256: createHash('sha256').update(readFileSync(path)).digest('hex') });
       }
     }
   };
   visit(root);
-  return importableAssets;
+  return assets;
+}
+
+export function verificationImportableAssetCount(root) {
+  return importableAssetState(root).size;
 }
 
 export function sealableProjectFingerprint(root) {
@@ -124,22 +129,41 @@ export async function prepareProjectImportsForSealing(root, runtime) {
     throw new ResultClassificationError('precondition', 'Godot import preparation requires project.godot in the sealed snapshot');
   }
   const originalProjectGodot = readFileSync(projectFile, 'utf8');
-  const importProjectGodot = projectGodotWithoutFlightDeckEditorPlugin(originalProjectGodot);
-  let result;
+  const importProjectGodot = projectGodotForImport(root, originalProjectGodot);
+  const started = performance.now();
+  const before = importableAssetState(root);
+  const passes = [];
   try {
-    if (importProjectGodot !== originalProjectGodot) {
-      writeFileAtomic(projectFile, importProjectGodot);
+    if (importProjectGodot !== originalProjectGodot) writeFileAtomic(projectFile, importProjectGodot);
+    for (let pass = 0; pass < 2; pass += 1) {
+      const remaining = runtime.timeoutMs - (performance.now() - started);
+      if (remaining <= 0) throw new ResultClassificationError('timeout', 'Godot transitive import preparation exhausted its deadline');
+      const result = await runProcess(runtime.godot, ['--headless', '--path', root, '--import'], {
+        cwd: root, timeoutMs: remaining, phase: 'import_preflight', quiet: true,
+      });
+      assertImportSucceeded(result); // A failed pass is terminal, never retried.
+      passes.push(boundedProcessTimings(result.timings));
+      const pending = [...importableAssetState(root)].filter(([path, asset]) => {
+        const prior = before.get(path);
+        const changed = !prior || prior.sha256 !== asset.sha256 || prior.mtimeMs !== asset.mtimeMs;
+        return changed && (!existsSync(`${path}.import`) || lstatSync(`${path}.import`).mtimeMs < asset.mtimeMs);
+      });
+      if (pending.length === 0) break;
+      if (pass === 1) throw new ResultClassificationError('precondition', 'Transitive assets remain unimported after two bounded import passes');
     }
-    // Single bounded attempt — never auto-retry or warm up for green.
-    result = await runProcess(runtime.godot, ['--headless', '--path', root, '--import'], {
-      cwd: root,
-      timeoutMs: runtime.timeoutMs,
-      phase: 'import_preflight',
-      quiet: true,
-    });
+    const totals = Object.fromEntries(['launchMs', 'executionMs', 'cleanupMs', 'totalMs']
+      .filter(key => passes.every(pass => Number.isFinite(pass?.[key])))
+      .map(key => [key, passes.reduce((sum, pass) => sum + pass[key], 0)]));
+    return { ...passes[0], ...totals, passes };
+  } catch (error) {
+    error.resultPhase ??= 'import_preflight';
+    throw error;
   } finally {
     writeFileAtomic(projectFile, originalProjectGodot);
   }
+}
+
+function assertImportSucceeded(result) {
   let error;
   if (result.cancelled) error = new ResultClassificationError('cancelled', 'Godot import preparation was cancelled', 'process_result');
   else if (result.timedOut) error = new ResultClassificationError('timeout', 'Godot import preparation timed out before the project could be sealed', 'process_result');
@@ -148,7 +172,7 @@ export async function prepareProjectImportsForSealing(root, runtime) {
   else if (result.status !== 0 || ERROR_PATTERN.test(result.output)) {
     error = new ResultClassificationError('precondition', 'Godot import preparation failed before the project could be sealed; no verification stage was started');
   }
-  if (!error) return boundedProcessTimings(result.timings);
+  if (!error) return;
   error.resultPhase = 'import_preflight';
   error.resultDiagnosticOutput = String(result.output ?? '');
   error.resultProcessEvidence = {
@@ -240,14 +264,31 @@ export async function createVerificationSnapshot(plan) {
 
 const FLIGHT_DECK_EDITOR_PLUGIN = 'res://addons/flight_deck/plugin.cfg';
 
-/** Remove only the Flight Deck Editor plugin entry; keep other plugins / importers / GDExtension. */
-function projectGodotWithoutFlightDeckEditorPlugin(source) {
-  const enabledPattern = /^enabled=PackedStringArray\((.*)\)$/m;
-  const match = source.match(enabledPattern);
-  if (!match || !match[1].includes(FLIGHT_DECK_EDITOR_PLUGIN)) return source;
-  const items = match[1]
-    .split(',')
-    .map((item) => item.trim())
-    .filter((item) => item && item !== `"${FLIGHT_DECK_EDITOR_PLUGIN}"`);
-  return source.replace(enabledPattern, `enabled=PackedStringArray(${items.join(', ')})`);
+// Scan the whole addon: registration commonly lives in a helper, not plugin.gd.
+function pluginHasImportHooks(root, plugin) {
+  if (!plugin.startsWith('res://')) return true;
+  const directory = dirname(resolve(root, plugin.slice(6)));
+  if (!pathIsInside(root, directory) || !existsSync(directory)) return true;
+  const hooks = /\b(add_import_plugin|add_scene_format_importer_plugin|add_scene_post_import_plugin|add_resource_conversion_plugin|EditorImportPlugin|EditorSceneFormatImporter|EditorScenePostImportPlugin|EditorResourceConversionPlugin)\b/;
+  const visit = (path) => {
+    const metadata = lstatSync(path);
+    if (metadata.isSymbolicLink()) throw new Error(`Editor plugin contains a symbolic link: ${path}`);
+    if (metadata.isDirectory()) return readdirSync(path).some(name => visit(join(path, name)));
+    if (!/\.(gd|cs|cfg)$/i.test(path)) return false;
+    return hooks.test(readFileSync(path, 'utf8'));
+  };
+  return visit(directory);
+}
+
+function projectGodotForImport(root, source) {
+  return source.replace(/(^\[editor_plugins\]\s*\n)([\s\S]*?)(?=^\[|$(?![\s\S]))/m, (section, header, body) => {
+    return header + body.replace(/^enabled\s*=\s*PackedStringArray\(([^)]*)\)/m, (_, values) => {
+      const items = values.match(/"(?:\\.|[^"\\])*"/g) ?? [];
+      const kept = items.filter(item => {
+        const plugin = JSON.parse(item);
+        return plugin !== FLIGHT_DECK_EDITOR_PLUGIN && pluginHasImportHooks(root, plugin);
+      });
+      return `enabled=PackedStringArray(${kept.join(', ')})`;
+    });
+  });
 }

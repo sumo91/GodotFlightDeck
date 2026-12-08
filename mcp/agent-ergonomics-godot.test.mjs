@@ -207,3 +207,77 @@ test('real Godot 4.7.2: probe.capture_checkpoint publishes multi-stage named PNG
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('real Godot 4.7.2: cold GLB extraction settles before sealing and check restores resource-loading UI plugins', { skip: !godot, timeout: 60000 }, async () => {
+  const { createVerificationSnapshot, removeVerificationSnapshot, assertVerificationSnapshotInputs } = await import('../cli/verification-snapshot.mjs');
+  const { resolveVerificationPlan } = await import('../cli/verification-plan.mjs');
+  const { generateInvocationIdentity } = await import('../cli/evidence-contract.mjs');
+  const { ERROR_PATTERN } = await import('../cli/tool-context.mjs');
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'gdeck-glb-cold-')));
+  const project = join(root, 'project');
+  let snapshot;
+  try {
+    mkdirSync(join(project, '.gdeck'), { recursive: true });
+    const settings = 'config_version=5\n[application]\nconfig/name="Cold GLB UI"\n[rendering]\nrenderer/rendering_method="gl_compatibility"\n';
+    writeFileSync(join(project, 'project.godot'), settings);
+    writeFileSync(join(project, '.gdeck/config.json'), JSON.stringify({ godotPath: godot, verificationProfiles: { fast: { check: true, unit: false } } }));
+    writeFileSync(join(project, 'make_png.gd'), 'extends SceneTree\nfunc _initialize():\n\tvar image = Image.create(2, 2, false, Image.FORMAT_RGBA8)\n\timage.fill(Color.GREEN)\n\timage.save_png("res://seed.png")\n\tquit()\n');
+    const generate = spawnSync(godot, ['--headless', '--path', project, '--script', 'res://make_png.gd'], { encoding: 'utf8', timeout: 10000 });
+    assert.equal(generate.status, 0, generate.stdout + generate.stderr);
+    const png = readFileSync(join(project, 'seed.png'));
+    rmSync(join(project, 'make_png.gd'));
+    rmSync(join(project, 'seed.png'));
+
+    const geometry = Buffer.alloc(60);
+    [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1].forEach((n, i) => geometry.writeFloatLE(n, i * 4));
+    const binary = Buffer.concat([geometry, png, Buffer.alloc((4 - png.length % 4) % 4)]);
+    const gltf = {
+      asset: { version: '2.0' }, scene: 0, scenes: [{ nodes: [0] }], nodes: [{ mesh: 0 }],
+      meshes: [{ primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, material: 0 }] }],
+      accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] }, { bufferView: 1, componentType: 5126, count: 3, type: 'VEC2' }],
+      buffers: [{ byteLength: binary.length }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 36 }, { buffer: 0, byteOffset: 36, byteLength: 24 }, { buffer: 0, byteOffset: 60, byteLength: png.length }],
+      images: [{ name: 'leaf_cluster', bufferView: 2, mimeType: 'image/png' }], textures: [{ source: 0 }],
+      materials: [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }],
+    };
+    const json = Buffer.from(JSON.stringify(gltf).padEnd(Math.ceil(JSON.stringify(gltf).length / 4) * 4, ' '));
+    const header = Buffer.alloc(20);
+    header.writeUInt32LE(0x46546c67, 0); header.writeUInt32LE(2, 4); header.writeUInt32LE(28 + json.length + binary.length, 8);
+    header.writeUInt32LE(json.length, 12); header.writeUInt32LE(0x4e4f534a, 16);
+    const chunk = Buffer.alloc(8); chunk.writeUInt32LE(binary.length, 0); chunk.writeUInt32LE(0x004e4942, 4);
+    writeFileSync(join(project, 'model.glb'), Buffer.concat([header, json, chunk, binary]));
+    const initial = spawnSync(godot, ['--headless', '--path', project, '--import'], { encoding: 'utf8', timeout: 20000 });
+    assert.equal(initial.status, 0, initial.stdout + initial.stderr);
+    assert.doesNotMatch(initial.stdout + initial.stderr, ERROR_PATTERN);
+    assert.match(readFileSync(join(project, 'model.glb.import'), 'utf8'), /gltf\/embedded_image_handling=1/);
+    const extracted = readFileSync(join(project, 'model_leaf_cluster.png'));
+    // This is the project as authored by an editor. Snapshot creation drops its import cache/sidecars.
+    mkdirSync(join(project, 'addons/ui'), { recursive: true });
+    writeFileSync(join(project, 'addons/ui/plugin.cfg'), '[plugin]\nname="Resource UI"\ndescription="Cold import regression"\nauthor="GDeck"\nversion="1"\nscript="plugin.gd"\n');
+    writeFileSync(join(project, 'addons/ui/plugin.gd'), '@tool\nextends EditorPlugin\nvar panel\nfunc _enter_tree():\n\tpanel = preload("panel.gd").new()\n\tadd_control_to_bottom_panel(panel, "Texture")\nfunc _exit_tree():\n\tremove_control_from_bottom_panel(panel)\n\tpanel.queue_free()\n');
+    // Exercise a resource -> extracted texture dependency from the panel callback.
+    writeFileSync(join(project, 'preview.tres'), '[gd_resource type="AtlasTexture" load_steps=2 format=3]\n[ext_resource type="Texture2D" path="res://model_leaf_cluster.png" id="1"]\n[resource]\natlas = ExtResource("1")\n');
+    writeFileSync(join(project, 'addons/ui/panel.gd'), '@tool\nextends Control\nfunc _ready():\n\tvar resource = load("res://preview.tres")\n\tassert(resource != null and resource.atlas != null)\n\tprint("GDECK_UI_TEXTURE_LOADED")\n');
+    const original = `${settings}\n[editor_plugins]\nenabled=PackedStringArray("res://addons/ui/plugin.cfg")\n`;
+    writeFileSync(join(project, 'project.godot'), original);
+    const plan = resolveVerificationPlan({ project, verificationProfile: 'fast', timeoutSeconds: 30, invocationIdentity: generateInvocationIdentity() });
+    snapshot = await createVerificationSnapshot(plan);
+    assert.equal(readFileSync(join(snapshot.project, 'project.godot'), 'utf8'), original);
+    assert.deepEqual(readFileSync(join(snapshot.project, 'model_leaf_cluster.png')), extracted);
+    assertVerificationSnapshotInputs(plan, snapshot.project);
+    const sidecar = readFileSync(join(snapshot.project, 'model_leaf_cluster.png.import'), 'utf8');
+    const texturePath = sidecar.match(/^path="res:\/\/(.*\.ctex)"$/m)?.[1];
+    assert.ok(texturePath && existsSync(join(snapshot.project, texturePath)), sidecar);
+    const check = runCli(['check', snapshot.project, '--timeout', '20'], {}, 30000);
+    assert.equal(check.status, 0, check.stdout + check.stderr);
+    // The CLI hides clean editor output; inspect a direct editor check for proof of the callback.
+    const editor = spawnSync(godot, ['--headless', '--path', snapshot.project, '--editor', '--quit'], { encoding: 'utf8', timeout: 20000 });
+    assert.equal(editor.status, 0, editor.stdout + editor.stderr);
+    assert.doesNotMatch(editor.stdout + editor.stderr, ERROR_PATTERN);
+    assert.match(editor.stdout, /GDECK_UI_TEXTURE_LOADED/);
+    assertVerificationSnapshotInputs(plan, snapshot.project);
+  } finally {
+    removeVerificationSnapshot(snapshot);
+    rmSync(root, { recursive: true, force: true });
+  }
+});

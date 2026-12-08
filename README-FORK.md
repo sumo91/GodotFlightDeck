@@ -23,7 +23,7 @@ and hangs — even for `gdeck version`.
 3. Direct mode uses the shared asynchronous process lifecycle in-process, with bounded TERM/KILL cleanup, instead of nesting another Node supervisor.
 4. Launcher: `bin\gdeck.cmd` / `bin\gdeck.mjs` sets `GODOT_BIN` default to Godot 4.7.1.
 5. **Windows export-template detection**: `templateDirectories()` includes `%APPDATA%\Godot\export_templates`.
-6. **Cold import** temporarily disables only the Flight Deck Editor plugin, then atomically restores `project.godot`.
+6. **Cold import** temporarily disables Flight Deck and non-importer Editor plugins, preserves addons with import hooks, then restores the original `project.godot` before sealing. A clean first pass may run one bounded follow-up pass for newly extracted or updated assets with missing/stale import sidecars. Failed imports are never retried; source-byte drift still fails closed.
 7. **Scenario ergonomics**: `--trace-events`, `wait_event.since: "command"`, `includeHistory`, static lint warnings.
 8. **Verify Failure Digest** for short Agent-readable failure summaries.
 9. **Doctor checks**: `cursor-compat-mode`, `addon-version-match`.
@@ -95,3 +95,18 @@ In `.gdeck/config.json`:
 Personal skill: `C:\Users\HYMOD\.cursor\skills\godot-flight-deck-cursor\SKILL.md`
 
 See also `CHANGELOG-FORK.md`.
+
+## Refresh the local installation
+
+From this checkout, run `node scripts/install-local.mjs --dry-run` to inspect the
+package manifest, then `node scripts/install-local.mjs` to refresh
+`~/.local/share/godot-flight-deck`. Use `--target <dir>` for a separate installation.
+The script stages the package files, runs `npm ci` from the MCP lockfile (without
+lifecycle scripts), records SHA-256 hashes and the current commit plus dirty-state
+flag, then renames the old installation to a timestamped backup and promotes the
+staging directory. A failed promotion restores the previous installation. Existing
+`gdeck` symlinks remain unchanged; restart MCP clients to load the new build.
+
+The two directory renames are individually atomic; there is a brief interval
+between them when the target is absent. Run the refresh while no new CLI/MCP
+process is being launched. Backups remain available for manual rollback.

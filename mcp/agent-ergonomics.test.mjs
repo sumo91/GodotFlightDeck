@@ -294,3 +294,106 @@ if (files.includes('res://tests/leaker_test.gd')) {
     rmSync(project, { recursive: true, force: true });
   }
 });
+
+test('import preflight preserves importer addons, removes UI plugins, and restores exact settings on success and failure', { skip: process.platform === 'win32' }, async () => {
+  const { prepareProjectImportsForSealing } = await import('../cli/verification-snapshot.mjs');
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'gdeck-import-plugins-')));
+  try {
+    const plugins = {
+      flight_deck: 'extends EditorPlugin\nfunc _enter_tree():\n\tadd_import_plugin(null)\n',
+      ui: '@tool\nextends EditorPlugin\nfunc _ready():\n\tload("res://texture.png")\n',
+      importer: '@tool\nextends EditorPlugin\nfunc _enter_tree():\n\tadd_import_plugin(preload("helper.gd").new())\n',
+      scene: '@tool\nextends EditorPlugin\n',
+      post: 'extends EditorScenePostImportPlugin\n',
+      converter: 'extends EditorResourceConversionPlugin\n',
+    };
+    for (const [name, script] of Object.entries(plugins)) {
+      mkdirSync(join(root, 'addons', name), { recursive: true });
+      writeFileSync(join(root, 'addons', name, 'plugin.cfg'), '[plugin]\nscript="plugin.gd"\n');
+      writeFileSync(join(root, 'addons', name, 'plugin.gd'), script);
+    }
+    writeFileSync(join(root, 'addons/importer/helper.gd'), 'extends EditorImportPlugin\n');
+    writeFileSync(join(root, 'addons/scene/helper.gd'), 'extends EditorSceneFormatImporter\n');
+    const original = `config_version=5\r\n[unrelated]\r\nenabled=PackedStringArray("leave me")\r\n[editor_plugins]\r\nenabled=PackedStringArray(${Object.keys(plugins).map(n => `"res://addons/${n}/plugin.cfg"`).join(', ')})\r\n[rendering]\r\nrenderer/rendering_method="gl_compatibility"\r\n`;
+    writeFileSync(join(root, 'project.godot'), original);
+    const engine = join(root, 'engine.mjs');
+    writeFileSync(engine, `#!${process.execPath}
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+writeFileSync('observed.txt', readFileSync('project.godot'));
+if (existsSync('fail')) { console.error('ERROR: terminal importer failure'); process.exit(1); }
+`, { mode: 0o700 });
+    for (const failure of [false, true]) {
+      if (failure) writeFileSync(join(root, 'fail'), '');
+      const run = prepareProjectImportsForSealing(root, { godot: engine, timeoutMs: 3000 });
+      if (failure) await assert.rejects(run, /import preparation failed/);
+      else await run;
+      const observed = readFileSync(join(root, 'observed.txt'), 'utf8');
+      assert.doesNotMatch(observed, /addons\/(flight_deck|ui)\//);
+      for (const name of ['importer', 'scene', 'post', 'converter']) assert.ok(observed.includes(`addons/${name}/plugin.cfg`));
+      assert.match(observed, /enabled=PackedStringArray\("leave me"\)/);
+      assert.equal(readFileSync(join(root, 'project.godot'), 'utf8'), original);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+for (const mode of ['created', 'updated', 'settled', 'unchanged', 'failed', 'error-output', 'timeout', 'still-pending']) {
+  test(`import preflight bounded secondary pass: ${mode}`, { skip: process.platform === 'win32' }, async () => {
+    const { prepareProjectImportsForSealing } = await import('../cli/verification-snapshot.mjs');
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'gdeck-import-pass-')));
+    try {
+      writeFileSync(join(root, 'project.godot'), 'config_version=5\n');
+      if (mode === 'updated' || mode === 'unchanged') writeFileSync(join(root, 'texture.png'), 'original');
+      const engine = join(root, 'engine.mjs');
+      writeFileSync(engine, `#!${process.execPath}
+import { existsSync, readFileSync, writeFileSync, utimesSync } from 'node:fs';
+const mode = ${JSON.stringify(mode)};
+const pass = existsSync('passes') ? Number(readFileSync('passes', 'utf8')) + 1 : 1;
+writeFileSync('passes', String(pass));
+if (mode !== 'unchanged') {
+  writeFileSync('texture.png', 'extracted');
+  utimesSync('texture.png', 100, 100);
+}
+if (mode === 'failed') process.exit(1);
+if (mode === 'error-output') console.error('ERROR: importer failure with zero exit');
+if (mode === 'timeout') await new Promise(resolve => setTimeout(resolve, 5000));
+if (mode === 'updated' && pass === 1) {
+  writeFileSync('texture.png.import', 'old'); utimesSync('texture.png.import', 50, 50);
+} else if (mode === 'settled' || (pass === 2 && mode !== 'still-pending')) {
+  writeFileSync('texture.png.import', 'imported'); utimesSync('texture.png.import', 200, 200);
+}
+`, { mode: 0o700 });
+      const run = prepareProjectImportsForSealing(root, { godot: engine, timeoutMs: mode === 'timeout' ? 500 : 3000 });
+      if (['failed', 'error-output', 'timeout', 'still-pending'].includes(mode)) await assert.rejects(run);
+      else {
+        const timings = await run;
+        assert.equal(timings.passes.length, ['created', 'updated'].includes(mode) ? 2 : 1);
+      }
+      assert.equal(Number(readFileSync(join(root, 'passes'), 'utf8')), ['created', 'updated', 'still-pending'].includes(mode) ? 2 : 1);
+      assert.equal(readFileSync(join(root, 'project.godot'), 'utf8'), 'config_version=5\n');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
+
+test('import preparation keeps source-byte drift detection strict for changed and newly generated PNGs', { skip: process.platform === 'win32' }, async () => {
+  const { createVerificationSnapshot } = await import('../cli/verification-snapshot.mjs');
+  for (const existing of [true, false]) {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'gdeck-import-drift-')));
+    try {
+      mkdirSync(join(root, '.gdeck'));
+      writeFileSync(join(root, 'project.godot'), 'config_version=5\n');
+      writeFileSync(join(root, 'model.glb'), 'fake model');
+      if (existing) writeFileSync(join(root, 'texture.png'), 'planned texture');
+      const engine = join(root, 'engine.mjs');
+      writeFileSync(engine, `#!${process.execPath}
+import { writeFileSync, utimesSync } from 'node:fs';
+writeFileSync('texture.png', 'different texture'); utimesSync('texture.png', 100, 100);
+writeFileSync('texture.png.import', 'settled'); utimesSync('texture.png.import', 200, 200);
+`, { mode: 0o700 });
+      writeFileSync(join(root, '.gdeck/config.json'), JSON.stringify({ godotPath: engine, verificationProfiles: { fast: { check: true, unit: false } } }));
+      const plan = resolveVerificationPlan({ project: root, verificationProfile: 'fast', timeoutSeconds: 5, invocationIdentity: generateInvocationIdentity() });
+      await assert.rejects(createVerificationSnapshot(plan), error => error.resultClassification === 'plan_drift');
+      if (existing) assert.equal(readFileSync(join(root, 'texture.png'), 'utf8'), 'planned texture');
+      else assert.equal(existsSync(join(root, 'texture.png')), false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }
+});
