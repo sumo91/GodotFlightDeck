@@ -131,7 +131,7 @@ function structuredStageFact(stage) {
     const failed = firstFailedUnitCase(report);
     if (!failed) return null;
     const failureKind = boundedText(failed.failure_kind, 80);
-    const classification = ['test_load', 'test_contract'].includes(failureKind)
+    const classification = ['test_load', 'test_contract', 'compile_error'].includes(failureKind)
       ? 'precondition'
       : failureKind === 'assertion' ? 'unit_assertion' : 'unknown';
     const detail = Array.isArray(failed.failure_details) ? failed.failure_details[0] : null;

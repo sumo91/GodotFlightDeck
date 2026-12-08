@@ -136,7 +136,29 @@ function semanticFingerprint(kind, value) {
   return { kind, state: 'semantic', sha256: digestValue(value) };
 }
 
-function projectTreeFingerprint(project, generatedEffects, config, observation = null) {
+function directoryHasGdignore(directoryPath) {
+  try {
+    if (!statSync(directoryPath).isDirectory()) return false;
+    const ignorePath = join(directoryPath, '.gdignore');
+    return existsSync(ignorePath) && statSync(ignorePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function symlinkTargetsDirectory(linkPath) {
+  try {
+    return statSync(linkPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function projectTreeFingerprint(project, generatedEffects, config, observation = null, protectedPaths = []) {
+  const configuredExportDirectories = Object.values(isRecord(config.exports?.targets) ? config.exports.targets : {})
+    .filter((definition) => isRecord(definition) && typeof definition.path === 'string')
+    .map((definition) => dirname(resolve(project, definition.path)))
+    .filter((item) => pathIsInside(project, item));
   const exclusions = [
     { path: join(project, '.git'), subtree: true },
     { path: join(project, '.godot'), subtree: true },
@@ -145,13 +167,19 @@ function projectTreeFingerprint(project, generatedEffects, config, observation =
     ...generatedEffects
       .filter((effect) => typeof effect?.path === 'string')
       .map((effect) => ({ path: resolve(effect.path), subtree: effect.kind === 'replace-directory' })),
-    ...Object.values(isRecord(config.exports?.targets) ? config.exports.targets : {})
-      .filter((definition) => isRecord(definition) && typeof definition.path === 'string')
-      .map((definition) => ({ path: dirname(resolve(project, definition.path)), subtree: true })),
+    ...configuredExportDirectories.map((path) => ({ path, subtree: true })),
   ]
     .filter((item) => pathIsInside(project, item.path))
     .filter((item, index, values) => values.findIndex((candidate) => candidate.path === item.path && candidate.subtree === item.subtree) === index)
     .sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : Number(left.subtree) - Number(right.subtree));
+  const normalizedProtected = protectedPaths
+    .filter((item) => typeof item === 'string' && item.length > 0)
+    .map((item) => resolve(item))
+    .filter((item) => item === project || pathIsInside(project, item));
+  const isProtectedOrAncestor = (candidate) => normalizedProtected.some(
+    (protectedPath) => protectedPath === candidate || pathIsInside(candidate, protectedPath),
+  );
+  const dynamicExclusions = [];
   const exclusionAncestors = new Set();
   for (const exclusion of exclusions) {
     let ancestor = dirname(exclusion.path);
@@ -195,7 +223,17 @@ function projectTreeFingerprint(project, generatedEffects, config, observation =
       const path = join(directory, entry.name);
       const relation = relative(project, path);
       if (exclusions.some((item) => path === item.path || (item.subtree && pathIsInside(item.path, path)))) continue;
-      if (entry.isSymbolicLink()) throw new Error(`Verification source tree must not contain symbolic links: ${path}`);
+      if (entry.isSymbolicLink()) {
+        const isInactiveExportDirectory = symlinkTargetsDirectory(path)
+          && !isProtectedOrAncestor(path)
+          && configuredExportDirectories.some((dir) => dir === path || pathIsInside(path, dir));
+        const isGdignoredDirectory = !isProtectedOrAncestor(path) && directoryHasGdignore(path);
+        if (isGdignoredDirectory || isInactiveExportDirectory) {
+          dynamicExclusions.push({ path, subtree: true });
+          continue;
+        }
+        throw new Error(`Verification source tree must not contain symbolic links: ${path}`);
+      }
       if (entry.isFile() && entry.name.endsWith('.import')) continue;
       if (entry.isFile() && entry.name.endsWith('.uid')) {
         const bytes = readPlanFile(path, observation);
@@ -207,6 +245,10 @@ function projectTreeFingerprint(project, generatedEffects, config, observation =
         continue;
       }
       if (entry.isDirectory()) {
+        if (!isProtectedOrAncestor(path) && directoryHasGdignore(path)) {
+          dynamicExclusions.push({ path, subtree: true });
+          continue;
+        }
         if (!exclusionAncestors.has(path)) {
           directoryCount += 1;
           hash.update(`directory\0${relation}\0`);
@@ -256,13 +298,16 @@ function projectTreeFingerprint(project, generatedEffects, config, observation =
     }
   };
   visit(project);
+  const allExclusions = [...exclusions, ...dynamicExclusions]
+    .filter((item, index, values) => values.findIndex((candidate) => candidate.path === item.path && candidate.subtree === item.subtree) === index)
+    .sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : Number(left.subtree) - Number(right.subtree));
   return {
     fingerprint: { kind: 'project-tree', state: 'tree', fileCount, directoryCount, totalBytes, sha256: hash.digest('hex'),
       categories: [...categories.values()].sort((a, b) => a.category.localeCompare(b.category))
         .map(({ hash: categoryHash, ...item }) => ({ ...item, sha256: categoryHash.digest('hex') })) },
     uidFingerprint: { kind: 'uid-sidecars', state: 'files', files: uidFiles },
     importableAssetCount,
-    exclusions: exclusions.map((item) => ({ path: relative(project, item.path).replaceAll('\\', '/'), subtree: item.subtree })),
+    exclusions: allExclusions.map((item) => ({ path: relative(project, item.path).replaceAll('\\', '/'), subtree: item.subtree })),
   };
 }
 
@@ -852,7 +897,27 @@ export function resolveVerificationPlan(options = {}) {
     if (!pathIsInside(project, path)) throw new Error(`Verification generated path must stay inside the project: ${path}`);
     if (pathContainsSymlink(project, path)) throw new Error(`Verification generated path must not contain symbolic links: ${path}`);
   }
-  const sourceTree = projectTreeFingerprint(project, generatedEffects, config, observation);
+  const protectedPaths = [
+    join(project, 'project.godot'),
+    configPath(project),
+    join(project, 'addons', 'flight_deck'),
+    ...stages
+      .filter((stage) => stage.disposition === 'run' || stage.disposition === 'blocked')
+      .flatMap((stage) => {
+        const paths = [];
+        if (stage.kind === 'unit') paths.push(testsDirectory);
+        if (stage.runtime?.scenarioPath) paths.push(stage.runtime.scenarioPath);
+        if (stage.runtime?.baselinePath) paths.push(stage.runtime.baselinePath);
+        if (stage.runtime?.fixtureAdapter) paths.push(resolve(project, stage.runtime.fixtureAdapter.slice('res://'.length)));
+        if (stage.kind === 'export') {
+          paths.push(join(project, 'export_presets.cfg'));
+          paths.push(join(project, 'build', 'release-manifest.json'));
+          if (stage.runtime?.output) paths.push(dirname(resolve(project, stage.runtime.output)));
+        }
+        return paths;
+      }),
+  ];
+  const sourceTree = projectTreeFingerprint(project, generatedEffects, config, observation, protectedPaths);
   fingerprints.push(sourceTree.fingerprint, sourceTree.uidFingerprint);
   const preparation = {
     godotImportRequired: sourceTree.importableAssetCount > 0

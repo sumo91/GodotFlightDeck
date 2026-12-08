@@ -11,7 +11,8 @@ export const CLI_OPTIONS = Object.freeze({
   tolerance: option(true, 'N', 'Visual changed-pixel ratio limit'),
   threshold: option(true, 'N', 'Visual per-pixel difference threshold'),
   filter: option(true, 'TEXT', 'Unit test name or class-info member name filter', { allowOptionLikeValue: true }),
-  file: option(true, 'PATH', 'Check a single .gd script instead of the whole project'),
+  file: option(true, 'PATH', 'Check or run a single .gd script instead of the whole project/suite'),
+  'isolate-leaks': option(false, '', 'When a unit run leaks ObjectDB instances or resources at exit, bisect test files to attribute the leak'),
   query: option(true, 'JSON', 'White-listed read-only runtime query list (property/tree/signals/group)'),
   'query-file': option(true, 'PATH', 'File containing the runtime query JSON list'),
   watch: option(false, '', 'Stream the game stdout/stderr live with error markers'),
@@ -86,7 +87,7 @@ export const CLI_COMMANDS = Object.freeze({
   }),
   'export-init': command('Create desktop export presets and configuration', 'gdeck export-init [project]', [], [positional('project')]),
   export: command('Build configured internal desktop artifacts', 'gdeck export <macos|windows|linux|all> [project] [--debug] [--publish] [--timeout SECONDS]', ['debug', 'publish', 'godot', 'output', 'timeout'], [positional('target', true), positional('project')]),
-  unit: command('Discover and run headless GDScript unit tests', 'gdeck unit [project] [--filter TEXT] [--verbosity LEVEL]', ['filter', 'output', 'godot', 'timeout', 'verbosity'], [positional('project')]),
+  unit: command('Discover and run headless GDScript unit tests', 'gdeck unit [project] [--file PATH] [--filter TEXT] [--isolate-leaks] [--verbosity LEVEL]', ['file', 'filter', 'isolate-leaks', 'output', 'godot', 'timeout', 'verbosity'], [positional('project')]),
   scene: command('Inspect or edit scene integrity', 'gdeck scene doctor [project] [--json] | gdeck scene set <scene> <node> <property> <json> [--apply] | gdeck scene restore <snapshot> [--apply]', ['json', 'godot', 'timeout', 'apply'], [positional('project')], { defaultAction: 'doctor', actions: {
     doctor: nestedAction('gdeck scene doctor [project] [--json]', ['json', 'godot', 'timeout'], 1, 2),
     set: nestedAction('gdeck scene set <scene> <node-path> <property> <json-value> [project] [--apply]', ['apply', 'json', 'godot', 'timeout'], 5, 6),
@@ -124,7 +125,8 @@ export const PI_FIELDS = Object.freeze({
   batchName: field('string', { maxLength: 80, description: 'Batch transaction name' }),
   operations: field('operations', { minItems: 1, maxItems: 100 }),
   commit: field('boolean', { description: 'Commit a validated batch; false performs dry-run only' }),
-  file: field('string', { description: 'Check a single .gd script instead of the whole project' }),
+  file: field('string', { description: 'Check or run a single .gd script instead of the whole project/suite' }),
+  isolateLeaks: field('boolean', { description: 'When a unit run leaks ObjectDB instances or resources at exit, bisect test files to attribute the leak' }),
   json: field('boolean', { description: 'Emit structured JSON output where supported' }),
   apply: field('boolean', { description: 'Commit a write operation after dry-run preview' }),
   scene: field('string', { description: 'Scene res:// path to edit' }),
@@ -145,8 +147,8 @@ export const PI_FAMILIES = Object.freeze({
     },
   },
   validate: {
-    toolName: 'gdeck_validate', fields: ['project', 'timeout', 'profile', 'name', 'filter', 'frames', 'warmupFrames', 'tolerance', 'threshold', 'verbosity', 'file', 'json'], actions: {
-      check: action('check', ['file', 'timeout'], 'never', 'none'), unit: action('unit', ['filter', 'timeout', 'verbosity'], 'never', 'none'),
+    toolName: 'gdeck_validate', fields: ['project', 'timeout', 'profile', 'name', 'filter', 'frames', 'warmupFrames', 'tolerance', 'threshold', 'verbosity', 'file', 'isolateLeaks', 'json'], actions: {
+      check: action('check', ['file', 'timeout'], 'never', 'none'), unit: action('unit', ['file', 'filter', 'isolateLeaks', 'timeout', 'verbosity'], 'never', 'none'),
       scenario: action('scenario', ['name', 'profile', 'frames', 'timeout'], 'never', 'none'),
       baseline: action('baseline', ['profile', 'frames', 'timeout'], 'always', 'destructive'),
       visual: action('visual-test', ['profile', 'tolerance', 'threshold', 'timeout'], 'never', 'none'),

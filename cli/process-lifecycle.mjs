@@ -330,7 +330,7 @@ export function executeProcess(specification, { signal, onOutput, handleSignals 
     }
 
     const LIFECYCLE_RESOURCE_PREFIXES = [
-      'gdeck-fixture-run-', 'gdeck-verification-snapshot-', 'gdeck-release-project-', 'gdeck-native-smoke-', 'gdeck-class-info-', 'gdeck-pi-batch-',
+      'gdeck-fixture-run-', 'gdeck-verification-snapshot-', 'gdeck-release-project-', 'gdeck-native-smoke-', 'gdeck-class-info-', 'gdeck-pi-batch-', 'gdeck-leak-bisect-',
     ];
 
     async function lifecycleResourceIsSafe(path) {
@@ -340,7 +340,7 @@ export function executeProcess(specification, { signal, onOutput, handleSignals 
         const temporary = parent === await realpathAsync(tmpdir())
           && LIFECYCLE_RESOURCE_PREFIXES.some((prefix) => basename(path).startsWith(prefix));
         const exportStaging = lifecycleProjectRoots.some((root) => parent === join(root, '.gdeck', 'export-staging'));
-        const captureStaging = /^\.gdeck-ab-[A-Za-z0-9]{6}$/.test(basename(path))
+        const captureStaging = /^\.gdeck-(?:ab|checkpoints)-[A-Za-z0-9]{6}$/.test(basename(path))
           && lifecycleProjectRoots.some((root) => parent === join(root, '.gdeck', 'captures'));
         return temporary || exportStaging || captureStaging;
       } catch (error) {

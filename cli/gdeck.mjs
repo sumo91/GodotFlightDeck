@@ -3,7 +3,7 @@ import { CLI_COMMANDS, parseCliArguments, publicCommandDescription } from '../re
 import { fsyncBestEffort, syncDirectoryBestEffort, writeFileAtomic, writeFileAtomicNoReplace } from './atomic-files.mjs';
 import { capturePairSummary, publishCapturePairs } from './capture-ab.mjs';
 import { classInfoCommand } from './class-info.mjs';
-import { renderDiagnosticText, writeUnitDiagnostics } from './diagnostics.mjs';
+import { extractFirstErrorSnippet, renderCliFailureSummary, renderDiagnosticText, writeUnitDiagnostics } from './diagnostics.mjs';
 import { assessDoctorCapabilities, capabilityRelevanceForPlan } from './doctor-capabilities.mjs';
 import { AGENT_DECISION_TREE, EDITOR_ACTION_CATALOG, HELP_DOMAINS, describeEditorAction, listEditorActionsByLayer, resolveEditorBridgePolicy, validateBatchOperations } from './editor-catalog.mjs';
 import { generateInvocationIdentity, requireInvocationIdentity } from './evidence-contract.mjs';
@@ -19,8 +19,8 @@ import { withRuntimeClockMetadata } from './runtime-clock.mjs';
 import { pathContainsSymlink, pathIsInside } from './safety.mjs';
 import { formatScenarioLintWarnings, lintScenarioDefinition } from './scenario-lint.mjs';
 import { ADDON_SOURCE, CLI_FILE, DEFAULT_TIMEOUT_SECONDS, ERROR_PATTERN, PROCESS_CLEANUP_TIMEOUT_MS, PROCESS_RUNNER, PROCESS_WATCHDOG_GRACE_MS, TOOL_ROOT, TOOL_VERSION, color, timestamp } from './tool-context.mjs';
-import { unitBindingForExecution, unitRuntimeArguments, verificationUnitOwnerNonce } from './unit-binding.mjs';
-import { createUnitProgressStream, normalizeVerbosity, projectUnitProgress, projectUnitSlowestCases, unitExecutionBindingMatches, unitReportDisposition } from './unit-progress.mjs';
+import { resolveUnitFileOption, unitBindingForExecution, unitRuntimeArguments, verificationUnitOwnerNonce } from './unit-binding.mjs';
+import { createUnitExecutionBinding, createUnitProgressStream, normalizeVerbosity, projectUnitProgress, projectUnitSlowestCases, unitExecutionBindingMatches, unitReportDisposition } from './unit-progress.mjs';
 import { assertVerificationPlanDigest, resolveVerificationPlan, verificationPlanExecutionBudgetMilliseconds } from './verification-plan.mjs';
 import { assertCurrentVerificationPlanForEffect, assertVerificationSnapshotInputs, prepareProjectImportsForSealing, sealableProjectFingerprint, setVerificationTreeReadOnly, verificationImportableAssetCount } from './verification-snapshot.mjs';
 import { verificationExecutionPath, verificationExecutionProject } from './verification-stage.mjs';
@@ -2155,6 +2155,61 @@ async function runProfileGodot(godot, args, options, fixtureAdapter) {
   }
 }
 
+const PNG_MAGIC = Buffer.from('89504e470d0a1a0a', 'hex');
+
+function sanitizeCheckpointSlug(label) {
+  const cleaned = String(label ?? '').replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 64);
+  return cleaned || 'checkpoint';
+}
+
+function publishCheckpointCaptures(data, stagedCheckpointsDir, primaryOutputPath) {
+  if (!Array.isArray(data?.captures) || data.captures.length === 0) return [];
+  if (data.captures.length > 32) throw new Error('Checkpoint capture limit exceeded (maximum 32)');
+  const outputDir = dirname(primaryOutputPath);
+  const outputStem = basename(primaryOutputPath).replace(/\.png$/i, '') || 'capture';
+  const usedSlugs = new Map();
+  const planned = [];
+  for (const entry of data.captures) {
+    if (!entry || typeof entry !== 'object' || typeof entry.label !== 'string' || !entry.label.trim()
+      || !Number.isInteger(entry.frame) || entry.frame < 0
+      || (entry.error !== undefined && entry.error !== 0)
+      || typeof entry.path !== 'string' || !entry.path) {
+      throw new Error('Checkpoint capture report entry is invalid or failed');
+    }
+    const stagedPath = resolve(entry.path);
+    if (!pathIsInside(stagedCheckpointsDir, stagedPath) || !existsSync(stagedPath)) {
+      throw new Error(`Checkpoint capture artifact is missing or outside staging: ${entry.label}`);
+    }
+    const stat = lstatSync(stagedPath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error(`Checkpoint capture artifact is unsafe: ${entry.label}`);
+    }
+    const bytes = readFileSync(stagedPath);
+    if (bytes.length < 24 || !bytes.subarray(0, 8).equals(PNG_MAGIC)) {
+      throw new Error(`Checkpoint capture artifact is not a valid PNG: ${entry.label}`);
+    }
+    const baseSlug = sanitizeCheckpointSlug(entry.label);
+    const seen = (usedSlugs.get(baseSlug) ?? 0) + 1;
+    usedSlugs.set(baseSlug, seen);
+    const uniqueSlug = seen === 1 ? baseSlug : `${baseSlug}-${seen}`;
+    const destination = join(outputDir, `${outputStem}--${uniqueSlug}.png`);
+    planned.push({ label: entry.label, frame: entry.frame, stagedPath, destination });
+  }
+  const publishedPaths = [];
+  try {
+    mkdirSync(outputDir, { recursive: true });
+    for (const item of planned) {
+      renameSync(item.stagedPath, item.destination);
+      publishedPaths.push(item.destination);
+    }
+  } catch (error) {
+    for (const path of publishedPaths) rmSync(path, { force: true });
+    throw error;
+  }
+  data.captures = planned.map(({ label, frame, destination }) => ({ label, frame, path: destination }));
+  return data.captures;
+}
+
 async function captureProject(positional, options, internalStage = null) {
   const runtime = internalStage?.stage.runtime;
   const selected = internalStage ? { project: internalStage.plan.project, profile: internalStage.stage.target } : projectAndProfile(positional);
@@ -2174,14 +2229,17 @@ async function captureProject(positional, options, internalStage = null) {
   const fixtureAdapter = runtime?.fixtureAdapter ?? fixtureAdapterFor(project, profile);
   const staging = mkdtempSync(join(dirname(output), '.gdeck-capture-'));
   const stagedImage = join(staging, 'capture.png');
+  const stagedCheckpoints = join(staging, 'checkpoints');
   const stagedReport = join(staging, 'report.json');
   let publishedReport = false;
   let publishedImage = false;
+  let publishedCheckpoints = [];
   try {
     const userArgs = [
       ...profileUserArgs,
       ...(fixtureAdapter ? [`--gdeck-fixture-adapter=${fixtureAdapter}`] : []),
       `--gdeck-capture=${stagedImage}`,
+      `--gdeck-checkpoints-dir=${stagedCheckpoints}`,
       `--gdeck-report=${stagedReport}`,
       `--gdeck-after-frames=${frames}`,
       `--gdeck-seed=${seedValue}`,
@@ -2197,9 +2255,10 @@ async function captureProject(positional, options, internalStage = null) {
     const data = JSON.parse(readFileSync(stagedReport, 'utf8'));
     const image = readFileSync(stagedImage);
     if (data.capture !== stagedImage || data.capture_error !== 0
-      || image.length < 24 || !image.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) {
+      || image.length < 24 || !image.subarray(0, 8).equals(PNG_MAGIC)) {
       throw new Error('Capture did not produce a matching successful report and PNG');
     }
+    publishedCheckpoints = publishCheckpointCaptures(data, stagedCheckpoints, output);
     data.capture = output;
     writeFileAtomicNoReplace(report, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
     publishedReport = true;
@@ -2207,10 +2266,19 @@ async function captureProject(positional, options, internalStage = null) {
     publishedImage = true;
     console.log(color.green('Capture complete'));
     console.log(`  Image:  ${output}`);
+    if (publishedCheckpoints.length > 0) {
+      console.log(`  Checkpoints: ${publishedCheckpoints.length}`);
+      for (const checkpoint of publishedCheckpoints) {
+        console.log(`    - ${checkpoint.label} (frame ${checkpoint.frame}): ${checkpoint.path}`);
+      }
+    }
     console.log(`  Report: ${report}`);
     return 0;
   } finally {
     if (publishedReport && !publishedImage) rmSync(report, { force: true });
+    if (!publishedImage) {
+      for (const checkpoint of publishedCheckpoints) rmSync(checkpoint.path, { force: true });
+    }
     rmSync(staging, { recursive: true, force: true });
   }
 }
@@ -2292,14 +2360,19 @@ async function runScenario(positional, options, internalStage = null) {
   if (abSteps.length) mkdirSync(abParent, { recursive: true });
   const abStaging = abSteps.length ? mkdtempSync(join(abParent, '.gdeck-ab-')) : '';
   const abDestination = abStaging ? join(abParent, `scenario-${scenarioStem}-${runTimestamp}-${basename(abStaging).slice(10)}-ab`) : '';
+  const checkpointStaging = capturesOutput ? mkdtempSync(join(dirname(output), '.gdeck-checkpoints-')) : '';
+  const checkpointRegistered = Boolean(checkpointStaging) && resolve(dirname(checkpointStaging)) === resolve(abParent);
   let abPublished = false;
+  let publishedCheckpoints = [];
   try {
   if (abStaging) lifecycleRegistryEvent('resource_add', abStaging);
+  if (checkpointRegistered) lifecycleRegistryEvent('resource_add', checkpointStaging);
   const userArgs = [
     ...profileUserArgs,
     ...scenarioUserArgs,
     ...(fixtureAdapter ? [`--gdeck-fixture-adapter=${fixtureAdapter}`] : []),
     ...(abStaging ? [`--gdeck-capture-ab-root=${abStaging}`] : []),
+    ...(checkpointStaging ? [`--gdeck-checkpoints-dir=${checkpointStaging}`] : []),
     `--gdeck-scenario=${path}`,
     `--gdeck-report=${report}`,
     `--gdeck-after-frames=${frames}`,
@@ -2319,6 +2392,19 @@ async function runScenario(positional, options, internalStage = null) {
   const data = JSON.parse(readFileSync(report, 'utf8'));
   const scenarioResult = data.scenario ?? {};
   let passed = result.status === 0 && !ERROR_PATTERN.test(result.output) && scenarioResult.status === 'passed';
+  let reportNeedsRewrite = false;
+  if (checkpointStaging && Array.isArray(data.captures) && data.captures.length > 0) {
+    try {
+      publishedCheckpoints = publishCheckpointCaptures(data, checkpointStaging, output);
+      reportNeedsRewrite = true;
+    } catch (error) {
+      passed = false;
+      scenarioResult.status = 'failed';
+      scenarioResult.failure_kind = 'precondition';
+      scenarioResult.failure = `Checkpoint capture publication failed: ${error.message}`;
+      reportNeedsRewrite = true;
+    }
+  }
   if (abStaging) {
     if (passed) {
       try {
@@ -2334,11 +2420,17 @@ async function runScenario(positional, options, internalStage = null) {
         console.error(error.message);
       }
     }
+    reportNeedsRewrite = true;
+  }
+  if (reportNeedsRewrite) {
     try { writeFileAtomic(report, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 }); }
     catch (error) {
       if (abPublished) rmSync(abDestination, { recursive: true, force: true });
+      for (const checkpoint of publishedCheckpoints) rmSync(checkpoint.path, { force: true });
       throw error;
     }
+  }
+  if (abStaging) {
     for (const pair of capturePairSummary(data.capture_ab)) {
       console.log(`  A/B step ${pair.step}: ${pair.published ? 'published' : 'not published'}${pair.artifacts ? `; ${pair.artifacts.side_by_side}` : ''}`);
     }
@@ -2358,12 +2450,22 @@ async function runScenario(positional, options, internalStage = null) {
     }
   }
   if (capturesOutput) console.log(`  Image:      ${output}`);
+  if (publishedCheckpoints.length > 0) {
+    console.log(`  Checkpoints: ${publishedCheckpoints.length}`);
+    for (const checkpoint of publishedCheckpoints) {
+      console.log(`    - ${checkpoint.label} (frame ${checkpoint.frame}): ${checkpoint.path}`);
+    }
+  }
   console.log(`  Report:     ${report}`);
   return passed ? 0 : processStatusOr(result);
   } finally {
     if (abStaging) {
       rmSync(abStaging, { recursive: true, force: true });
       lifecycleRegistryEvent('resource_remove', abStaging);
+    }
+    if (checkpointStaging) {
+      rmSync(checkpointStaging, { recursive: true, force: true });
+      if (checkpointRegistered) lifecycleRegistryEvent('resource_remove', checkpointStaging);
     }
   }
 }
@@ -2556,11 +2658,128 @@ function readUnitReportStable(report, maximumBytes = 64 * 1024 * 1024) {
   }
 }
 
+const LEAK_PATTERN = /Leaked instance:|resources still in use|ObjectDB instances? (?:was |were )?leaked/;
+
+function discoverUnitTestFilesResPaths(projectRoot) {
+  const testsRoot = join(projectRoot, 'tests');
+  if (!existsSync(testsRoot)) return [];
+  const files = [];
+  const visit = (current) => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue;
+      const child = join(current, entry.name);
+      if (entry.isDirectory()) visit(child);
+      else if (entry.isFile() && entry.name.endsWith('_test.gd')) {
+        files.push(`res://${relative(projectRoot, child).replaceAll('\\', '/')}`);
+      }
+    }
+  };
+  visit(testsRoot);
+  return files.sort();
+}
+
+async function isolateUnitLeaks({ project, executionProject, godot, options, timeoutMs }) {
+  const files = discoverUnitTestFilesResPaths(executionProject);
+  if (files.length <= 1) {
+    console.log(`  Leak attribution (--isolate-leaks): ${files[0] ?? 'no test files discovered'}`);
+    return;
+  }
+  const bisectDir = createLifecycleTemporaryDirectory('gdeck-leak-bisect-');
+  const maxProbes = Math.min(32, Math.max(12, Math.ceil(Math.log2(files.length)) * 3));
+  const deadline = Date.now() + Math.min(timeoutMs, 120_000);
+  let probes = 0;
+  let truncated = false;
+  let crossFileInteraction = false;
+  const culprits = [];
+  try {
+    const probeSubset = async (subset) => {
+      probes += 1;
+      const manifestPath = join(bisectDir, `manifest-${probes}.txt`);
+      const probeReport = join(bisectDir, `report-${probes}.json`);
+      writeFileSync(manifestPath, `${subset.join('\n')}\n`, { mode: 0o600 });
+      const runtimeArgs = [
+        '--tests=res://tests',
+        `--files-manifest=${manifestPath}`,
+        ...(options.filter ? [`--filter=${options.filter}`] : []),
+      ];
+      const probeTimeout = Math.max(5_000, Math.min(timeoutMs, deadline - Date.now()));
+      const probeBinding = createUnitExecutionBinding({
+        invocationIdentity: generateInvocationIdentity(),
+        ownerNonce: randomBytes(32).toString('hex'),
+        project,
+        outputPath: probeReport,
+        timeoutMs: probeTimeout,
+        runtimeArguments: runtimeArgs,
+      });
+      reserveDirectUnitReport(probeReport, probeBinding);
+      const args = [
+        '--headless', '--path', executionProject,
+        '--script', 'res://addons/flight_deck/unit_runner.gd', '--',
+        ...runtimeArgs,
+        `--report=${probeReport}`,
+        `--gdeck-unit-binding=${Buffer.from(JSON.stringify(probeBinding)).toString('base64url')}`,
+      ];
+      const probeResult = await runProcess(godot, args, {
+        cwd: executionProject, timeoutMs: probeTimeout, phase: 'unit_leak_bisect', quiet: true,
+      });
+      return {
+        leaked: LEAK_PATTERN.test(probeResult.output),
+        snippet: extractFirstErrorSnippet(probeResult, { maxContextLines: 1 }),
+      };
+    };
+    const bisect = async (subset, isRoot = false) => {
+      if (probes >= maxProbes || Date.now() >= deadline) {
+        truncated = true;
+        return;
+      }
+      if (subset.length === 1) {
+        const check = await probeSubset(subset);
+        if (check.leaked) culprits.push({ file: subset[0], snippet: check.snippet });
+        return;
+      }
+      const mid = Math.floor(subset.length / 2);
+      const left = subset.slice(0, mid);
+      const right = subset.slice(mid);
+      const leftRes = await probeSubset(left);
+      if (leftRes.leaked) {
+        if (left.length === 1) culprits.push({ file: left[0], snippet: leftRes.snippet });
+        else await bisect(left, false);
+      }
+      if (probes >= maxProbes || Date.now() >= deadline) {
+        truncated = true;
+        return;
+      }
+      const rightRes = await probeSubset(right);
+      if (rightRes.leaked) {
+        if (right.length === 1) culprits.push({ file: right[0], snippet: rightRes.snippet });
+        else await bisect(right, false);
+      }
+      if (isRoot && !leftRes.leaked && !rightRes.leaked) crossFileInteraction = true;
+    };
+    await bisect(files, true);
+  } finally {
+    removeLifecycleTemporaryDirectory(bisectDir);
+  }
+  console.log('  Leak attribution (--isolate-leaks):');
+  if (culprits.length > 0) {
+    console.log(`    Suspect file(s): ${culprits.map((item) => item.file).join(', ')}`);
+    const sample = culprits[0].snippet?.lines?.[0];
+    if (sample) console.log(`    Sample leak:     ${sample}`);
+  } else if (crossFileInteraction) {
+    console.log('    Result:          Leak only reproduced when files ran together (cross-file interaction)');
+  } else {
+    console.log('    Result:          No single file reproduced the leak within probe budget');
+  }
+  console.log(`    Probes run:      ${probes}${truncated ? ' (budget reached)' : ''}`);
+}
+
 async function runUnitTests(projectCandidate, options, internalStage = null, directUnitBinding = null) {
   const project = internalStage?.plan.project ?? resolveProject(projectCandidate);
   const executionProject = verificationExecutionProject(internalStage) ?? project;
   const testsDirectory = join(executionProject, 'tests');
-  if (!existsSync(testsDirectory)) {
+  if (options.file) {
+    resolveUnitFileOption(executionProject, options.file);
+  } else if (!existsSync(testsDirectory)) {
     console.error(color.red(`Tests directory missing: ${testsDirectory}`));
     return 1;
   }
@@ -2594,7 +2813,7 @@ async function runUnitTests(projectCandidate, options, internalStage = null, dir
     if (existsSync(report)) throw new ResultClassificationError('report_io', `Invocation-owned Unit report path is unexpectedly occupied: ${report}`);
     mkdirSync(dirname(report), { recursive: true });
   } else reserveDirectUnitReport(report, expectedBinding);
-  const runtimeArguments = unitRuntimeArguments(options);
+  const runtimeArguments = unitRuntimeArguments(options, project);
   const args = [
     '--headless', '--path', executionProject,
     '--script', 'res://addons/flight_deck/unit_runner.gd', '--',
@@ -2605,20 +2824,28 @@ async function runUnitTests(projectCandidate, options, internalStage = null, dir
   const result = await runProcess(godot, args, {
     cwd: executionProject, timeoutMs, phase: 'unit', quiet: true,
   });
-  if (result.status !== 0 || ERROR_PATTERN.test(result.output)) {
+  const hasLeak = LEAK_PATTERN.test(result.output);
+  const hasEngineIssue = result.status !== 0 || ERROR_PATTERN.test(result.output) || hasLeak;
+  if (hasEngineIssue) {
     const diagnostics = writeUnitDiagnostics(report, result);
     const hint = renderDiagnosticText(diagnostics);
     if (hint) console.error(hint);
     console.error(`Engine logs: ${diagnostics.logs.streams.stdout.path}; ${diagnostics.logs.streams.stderr.path}`);
   }
+  const printEngineSnippetOnly = () => {
+    const summary = renderCliFailureSummary({ streams: result, maxLines: 15, maxCases: 0 });
+    if (summary) console.error(summary);
+  };
   if (!existsSync(report)) {
     console.error(color.red('Unit tests failed without producing a report'));
+    printEngineSnippetOnly();
     return processStatusOr(result);
   }
   let data;
   try { data = readUnitReportStable(report); }
   catch (error) {
     console.error(color.red(`Unit tests produced an unreadable report: ${error.message}`));
+    printEngineSnippetOnly();
     return processStatusOr(result);
   }
   const disposition = unitReportDisposition(data, data.schema_version === 2 ? expectedBinding : undefined);
@@ -2626,14 +2853,26 @@ async function runUnitTests(projectCandidate, options, internalStage = null, dir
     console.error(color.red(disposition.state === 'incomplete'
       ? 'Unit execution ended with operational-only incomplete evidence'
       : 'Unit execution produced corrupt or mismatched evidence'));
+    printEngineSnippetOnly();
     console.log(`  Report:     ${report}`);
     return processStatusOr(result);
   }
-  const passed = result.status === 0 && !ERROR_PATTERN.test(result.output) && data.status === 'passed' && Number(data.summary?.total ?? 0) > 0;
+  const passed = result.status === 0 && !ERROR_PATTERN.test(result.output) && !hasLeak && data.status === 'passed' && Number(data.summary?.total ?? 0) > 0;
   console.log(passed ? color.green('Unit tests passed') : color.red('Unit tests failed'));
   console.log(`  Cases:      ${data.summary?.passed ?? 0}/${data.summary?.total ?? 0}`);
   console.log(`  Assertions: ${data.summary?.assertions ?? 0}`);
   console.log(`  Duration:   ${data.summary?.duration_ms ?? 0} ms`);
+  if (!passed) {
+    const failureSummary = renderCliFailureSummary({ streams: hasEngineIssue ? result : null, report: data, maxLines: 15, maxCases: 3 });
+    if (failureSummary) console.log(failureSummary);
+    if (hasLeak && !internalStage && !options.file) {
+      if (options['isolate-leaks']) {
+        await isolateUnitLeaks({ project, executionProject, godot, options, timeoutMs });
+      } else {
+        console.log('  Leak hint:  ObjectDB/resource leak detected at exit; re-run with --isolate-leaks to bisect the leaking test file(s).');
+      }
+    }
+  }
   if (normalizeVerbosity(options.verbosity, 'compact') !== 'compact') {
     for (const item of projectUnitSlowestCases(data, data.schema_version === 2 ? expectedBinding : undefined, { limit: 5 })) {
       console.log(`  Slow case:  #${item.ordinal} ${item.identifier} ${item.durationMs} ms`);

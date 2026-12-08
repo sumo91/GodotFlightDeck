@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
 const LIFECYCLE_TEMPORARY_PREFIXES = [
-  'gdeck-fixture-run-', 'gdeck-verification-snapshot-', 'gdeck-release-project-', 'gdeck-native-smoke-', 'gdeck-class-info-',
+  'gdeck-fixture-run-', 'gdeck-verification-snapshot-', 'gdeck-release-project-', 'gdeck-native-smoke-', 'gdeck-class-info-', 'gdeck-leak-bisect-',
 ];
 
 export function privateLifecycleRegistry() {
@@ -29,7 +29,7 @@ export function lifecycleRegistryEvent(event, path) {
   const exportStagingResource = basename(dirname(absolute)) === 'export-staging'
     && basename(dirname(dirname(absolute))) === '.gdeck';
   const captureStagingResource = basename(dirname(absolute)) === 'captures'
-    && basename(dirname(dirname(absolute))) === '.gdeck' && /^\.gdeck-ab-[A-Za-z0-9]{6}$/.test(basename(absolute));
+    && basename(dirname(dirname(absolute))) === '.gdeck' && /^\.gdeck-(?:ab|checkpoints)-[A-Za-z0-9]{6}$/.test(basename(absolute));
   if (!temporaryResource && !exportStagingResource && !captureStagingResource) {
     throw new ResultClassificationError('configuration', `Lifecycle resource path is outside an allowed invocation staging namespace: ${absolute}`);
   }

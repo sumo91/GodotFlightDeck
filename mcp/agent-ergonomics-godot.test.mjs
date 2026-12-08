@@ -1,0 +1,209 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, realpathSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+
+const godot = process.env.GODOT_BIN;
+const cli = fileURLToPath(new URL('../cli/gdeck.mjs', import.meta.url));
+const PNG_MAGIC = Buffer.from('89504e470d0a1a0a', 'hex');
+
+function runCli(args, envExtra = {}, timeout = 30000) {
+  return spawnSync(process.execPath, [cli, ...args], {
+    env: {
+      ...process.env,
+      GODOT_BIN: godot,
+      GDECK_CODEX_DIRECT: '1',
+      GDECK_CURSOR_COMPAT: '1',
+      ...envExtra,
+    },
+    encoding: 'utf8',
+    timeout,
+  });
+}
+
+test('real Godot 4.7.2: unit compile/runtime errors fail truthfully (no false-green count), inline error text, --file fast mode, and --isolate-leaks', { skip: !godot || process.platform === 'win32', timeout: 90000 }, () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'gdeck-ergonomics-godot-')));
+  const project = join(root, 'project');
+  const externalBuild = join(root, 'external-build');
+  const isolatedHome = join(root, 'home');
+  const env = {
+    HOME: isolatedHome,
+    XDG_DATA_HOME: isolatedHome,
+    XDG_CONFIG_HOME: isolatedHome,
+    XDG_CACHE_HOME: isolatedHome,
+  };
+  try {
+    mkdirSync(project, { recursive: true });
+    mkdirSync(externalBuild, { recursive: true });
+    mkdirSync(isolatedHome, { recursive: true });
+    writeFileSync(join(project, 'project.godot'), 'config_version=5\n[application]\nconfig/name="GDeck Ergonomics"\nrun/main_scene="res://main.tscn"\n[rendering]\nrenderer/rendering_method="gl_compatibility"\n');
+    writeFileSync(join(project, 'main.tscn'), '[gd_scene format=3]\n[node name="Root" type="Node2D"]\n');
+    const init = runCli(['init', project], env);
+    assert.equal(init.status, 0, init.stdout + init.stderr);
+    const check = runCli(['check', project, '--timeout', '30'], env);
+    assert.equal(check.status, 0, check.stdout + check.stderr);
+
+    const configPath = join(project, '.gdeck', 'config.json');
+    const config = JSON.parse(readFileSync(configPath, 'utf8'));
+    config.godotPath = godot;
+    config.verificationProfiles = { fast: { doctor: false, check: true, unit: true } };
+    writeFileSync(configPath, JSON.stringify(config, null, 2));
+
+    // Item 1: symlinked build dir with .gdignore should pass real Godot verify --profile fast!
+    writeFileSync(join(externalBuild, '.gdignore'), '');
+    writeFileSync(join(externalBuild, 'large.bin'), 'placeholder');
+    symlinkSync(externalBuild, join(project, 'build'));
+
+    mkdirSync(join(project, 'tests'), { recursive: true });
+    writeFileSync(join(project, 'tests', 'alpha_test.gd'), [
+      'extends FlightDeckTest',
+      'func test_alpha_one() -> void:',
+      '\tOS.delay_msec(300)',
+      '\tassert_equal(2 + 2, 4)',
+      'func test_alpha_two() -> void:',
+      '\tassert_true(true)',
+    ].join('\n') + '\n');
+    writeFileSync(join(project, 'tests', 'beta_test.gd'), [
+      'extends FlightDeckTest',
+      'func test_beta_one() -> void:',
+      '\tassert_equal("ok", "ok")',
+    ].join('\n') + '\n');
+
+    const verifyOk = runCli(['verify', project, '--profile', 'fast', '--timeout', '30'], env, 45000);
+    assert.equal(verifyOk.status, 0, verifyOk.stdout + verifyOk.stderr);
+    assert.match(verifyOk.stdout, /Verdict: PASSED/);
+
+    // Item 5 (prescan): total case count is known (3, not ?) before the first case finishes.
+    const progressRun = runCli(['unit', project, '--verbosity', 'diagnostic', '--timeout', '30'], env);
+    assert.equal(progressRun.status, 0, progressRun.stdout + progressRun.stderr);
+    assert.match(progressRun.stderr, /\/3\b/, progressRun.stderr);
+    assert.doesNotMatch(progressRun.stderr, /\/\?/, progressRun.stderr);
+
+    // Item 5a: --file single-file fast mode runs ONLY alpha_test.gd (2 cases, not 3).
+    const singleReport = join(project, '.gdeck', 'reports', 'single.json');
+    const singleRun = runCli(['unit', project, '--file', 'res://tests/alpha_test.gd', '--output', singleReport, '--timeout', '30'], env);
+    assert.equal(singleRun.status, 0, singleRun.stdout + singleRun.stderr);
+    assert.match(singleRun.stdout, /Cases:\s+2\/2/);
+    const singleData = JSON.parse(readFileSync(singleReport, 'utf8'));
+    assert.equal(singleData.summary.total, 2);
+    assert.equal(singleData.file, 'res://tests/alpha_test.gd');
+
+    // Item 2 + Item 3: broken dependent script loaded dynamically inside a test case MUST NOT yield 3/3 false-green!
+    writeFileSync(join(project, 'broken_dep.gd'), [
+      'extends RefCounted',
+      'func boom() -> void:',
+      '\tvar arr = []',
+      '\tvar cleared := arr[0]',
+      '\tprint(cleared)',
+    ].join('\n') + '\n');
+    writeFileSync(join(project, 'tests', 'dynamic_dep_test.gd'), [
+      'extends FlightDeckTest',
+      'func test_dynamic_broken_dep() -> void:',
+      '\tvar dep_script = load("res://broken_dep.gd")',
+      '\tvar dep = dep_script.new()',
+      '\tassert_true(dep != null)',
+    ].join('\n') + '\n');
+    const brokenReport = join(project, '.gdeck', 'reports', 'broken.json');
+    const brokenRun = runCli(['unit', project, '--output', brokenReport, '--timeout', '30'], env);
+    assert.notEqual(brokenRun.status, 0);
+    assert.match(brokenRun.stdout, /Cases:\s+3\/4/, brokenRun.stdout + brokenRun.stderr);
+    assert.match(brokenRun.stdout, /Cannot infer the type of "cleared"/, brokenRun.stdout + brokenRun.stderr);
+    assert.match(brokenRun.stdout, /test_dynamic_broken_dep/, brokenRun.stdout + brokenRun.stderr);
+    const brokenData = JSON.parse(readFileSync(brokenReport, 'utf8'));
+    assert.equal(brokenData.summary.passed, 3);
+    assert.equal(brokenData.summary.failed, 1);
+    const failedCase = brokenData.cases.find((c) => c.name === 'test_dynamic_broken_dep');
+    assert.equal(failedCase.passed, false);
+    assert.equal(failedCase.failure_kind, 'compile_error');
+    rmSync(join(project, 'tests', 'dynamic_dep_test.gd'));
+    rmSync(join(project, 'broken_dep.gd'));
+
+    // Item 5b: real Godot 4.7.2 UndoRedo leak attributed by --isolate-leaks!
+    writeFileSync(join(project, 'tests', 'gamma_test.gd'), 'extends FlightDeckTest\nfunc test_gamma() -> void:\n\tassert_true(true)\n');
+    writeFileSync(join(project, 'tests', 'leaker_test.gd'), [
+      'extends FlightDeckTest',
+      'func test_undo_redo_leak() -> void:',
+      '\tvar undo := UndoRedo.new()',
+      '\tassert_true(undo != null)',
+    ].join('\n') + '\n');
+    const leakRun = runCli(['unit', project, '--isolate-leaks', '--timeout', '45'], env, 60000);
+    assert.notEqual(leakRun.status, 0);
+    assert.match(leakRun.stdout, /Leak attribution \(--isolate-leaks\):/, leakRun.stdout + leakRun.stderr);
+    assert.match(leakRun.stdout, /Suspect file\(s\): res:\/\/tests\/leaker_test\.gd/, leakRun.stdout + leakRun.stderr);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('real Godot 4.7.2: probe.capture_checkpoint publishes multi-stage named PNG manifest', { skip: !godot || process.platform === 'win32', timeout: 60000 }, () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'gdeck-checkpoints-godot-')));
+  const project = join(root, 'project');
+  const isolatedHome = join(root, 'home');
+  const env = {
+    HOME: isolatedHome,
+    XDG_DATA_HOME: isolatedHome,
+    XDG_CONFIG_HOME: isolatedHome,
+    XDG_CACHE_HOME: isolatedHome,
+  };
+  try {
+    mkdirSync(join(project, 'qa'), { recursive: true });
+    mkdirSync(isolatedHome, { recursive: true });
+    writeFileSync(join(project, 'project.godot'), 'config_version=5\n[application]\nconfig/name="GDeck Checkpoints"\nrun/main_scene="res://main.tscn"\n[rendering]\nrenderer/rendering_method="gl_compatibility"\n');
+    writeFileSync(join(project, 'main.tscn'), '[gd_scene format=3]\n[node name="Root" type="Node2D"]\n[node name="Rect" type="ColorRect" parent="."]\noffset_right = 64.0\noffset_bottom = 64.0\ncolor = Color(0.2, 0.4, 0.8, 1)\n');
+    const init = runCli(['init', project], env);
+    assert.equal(init.status, 0, init.stdout + init.stderr);
+    const check = runCli(['check', project, '--timeout', '30'], env);
+    assert.equal(check.status, 0, check.stdout + check.stderr);
+
+    writeFileSync(join(project, 'qa', 'checkpoint_fixture.gd'), [
+      'extends Node',
+      'var _probe: Node',
+      'var _step := 0',
+      'func gdeck_setup(probe: Node) -> void:',
+      '\t_probe = probe',
+      'func _process(_delta: float) -> void:',
+      '\tif _probe == null:',
+      '\t\treturn',
+      '\t_step += 1',
+      '\tif _step == 3:',
+      '\t\t_probe.capture_checkpoint("close_view")',
+      '\telif _step == 6:',
+      '\t\t_probe.capture_checkpoint("strategic_view")',
+    ].join('\n') + '\n');
+
+    const configPath = join(project, '.gdeck', 'config.json');
+    const config = JSON.parse(readFileSync(configPath, 'utf8'));
+    config.godotPath = godot;
+    config.profiles.multi = { frames: 12, seed: 42, fixtureAdapter: 'res://qa/checkpoint_fixture.gd', userArgs: [] };
+    writeFileSync(configPath, JSON.stringify(config, null, 2));
+
+    const output = join(project, '.gdeck', 'captures', 'views.png');
+    const capture = runCli(['capture', 'multi', project, '--output', output, '--timeout', '30'], env, 45000);
+    assert.equal(capture.status, 0, capture.stdout + capture.stderr);
+    assert.match(capture.stdout, /Checkpoints: 2/);
+    assert.match(capture.stdout, /close_view/);
+    assert.match(capture.stdout, /strategic_view/);
+
+    const closePath = join(project, '.gdeck', 'captures', 'views--close_view.png');
+    const strategicPath = join(project, '.gdeck', 'captures', 'views--strategic_view.png');
+    for (const file of [output, closePath, strategicPath]) {
+      assert.equal(existsSync(file), true, `expected PNG to exist: ${file}`);
+      const bytes = readFileSync(file);
+      assert.ok(bytes.length > 24 && bytes.subarray(0, 8).equals(PNG_MAGIC), `expected valid PNG: ${file}`);
+    }
+    const reportLine = capture.stdout.split('\n').find((line) => line.includes('Report:'));
+    assert.ok(reportLine, capture.stdout);
+    const reportPath = reportLine.replace(/^.*Report:\s*/, '').trim();
+    const report = JSON.parse(readFileSync(reportPath, 'utf8'));
+    assert.equal(report.captures.length, 2);
+    assert.equal(report.captures[0].label, 'close_view');
+    assert.equal(report.captures[0].path, closePath);
+    assert.equal(report.captures[1].label, 'strategic_view');
+    assert.equal(report.captures[1].path, strategicPath);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

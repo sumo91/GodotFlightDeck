@@ -51,6 +51,7 @@ export const SERVICE_INFO = Object.freeze({
     "cli/process-lifecycle.mjs", "cli/watch-output.mjs", "cli/performance-budgets.mjs", "cli/plan-diagnostics.mjs", "cli/diagnostics.mjs", "cli/runtime-clock.mjs",
     "cli/result-envelope.mjs", "cli/evidence-journal.mjs", "cli/capture-ab.mjs",
     "godot/addons/flight_deck/capture_ab.gd", "godot/addons/flight_deck/visual_diff.gd",
+    "godot/addons/flight_deck/unit_runner.gd",
   ].map(path => readFileSync(join(TOOL_ROOT, path))))).digest("hex"),
   startedAt: new Date().toISOString(), processId: process.pid,
 });

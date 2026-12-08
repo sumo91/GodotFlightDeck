@@ -1,13 +1,13 @@
 import { fsyncBestEffort, writeFileAtomicNoReplace } from './atomic-files.mjs';
 import { capturePairSummary } from './capture-ab.mjs';
-import { boundedClockReport, diagnosticHints, firstReportDiagnostics, renderDiagnosticText } from './diagnostics.mjs';
+import { boundedClockReport, diagnosticHints, firstReportDiagnostics, renderCliFailureSummary, renderDiagnosticText } from './diagnostics.mjs';
 import { appendVerificationJournalRecord } from './evidence-journal.mjs';
 import { ResultClassificationError, buildResultEnvelope, renderResultEnvelopeMarkdown } from './result-envelope.mjs';
 import { pathContainsSymlink, pathIsInside } from './safety.mjs';
 import { TOOL_VERSION } from './tool-context.mjs';
 import { verificationPlanSummary } from './verification-plan.mjs';
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 function unitFailureDetails(stage) {
@@ -30,6 +30,33 @@ function unitFailureDetails(stage) {
       failures: Array.isArray(item.failures) ? item.failures : [],
       failureDetails: Array.isArray(item.failure_details) ? item.failure_details : [],
     }));
+}
+
+function readBoundedLogPreview(path, maxBytes = 65_536) {
+  if (typeof path !== 'string' || !path || !existsSync(path)) return '';
+  let fd;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size <= 0) return '';
+    const buffer = Buffer.alloc(Math.min(stat.size, maxBytes));
+    const count = readSync(fd, buffer, 0, buffer.length, 0);
+    return buffer.subarray(0, count).toString('utf8');
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function stageDiagnosticStreams(stage) {
+  const engineStreams = stage?.diagnostics?.engine?.logs?.streams;
+  const stageStreams = stage?.diagnostics?.logs?.streams;
+  const stderrPath = engineStreams?.stderr?.path ?? stageStreams?.stderr?.path ?? '';
+  const stdoutPath = engineStreams?.stdout?.path ?? stageStreams?.stdout?.path ?? '';
+  const stderr = readBoundedLogPreview(stderrPath);
+  const stdout = readBoundedLogPreview(stdoutPath);
+  return stderr || stdout ? { stderr, stdout } : null;
 }
 
 export function printVerificationFailureDigest(report, output, markdown, options = {}) {
@@ -91,6 +118,27 @@ export function printVerificationFailureDigest(report, output, markdown, options
   if (recent.length) console.log(`  Recent stages: ${recent.join(', ')}`);
   const capture = decisive?.report?.capture || decisive?.artifacts?.find?.((item) => item?.kind === 'capture')?.path;
   if (capture) console.log(`  Capture: ${capture}`);
+  if (decisive) {
+    const unitFailures = unitFailureDetails(decisive);
+    const failureDetails = renderCliFailureSummary({
+      streams: stageDiagnosticStreams(decisive),
+      report: unitFailures.length > 0
+        ? {
+          cases: unitFailures.map((item) => ({
+            name: item.name,
+            file: item.file,
+            passed: false,
+            failure_kind: item.failureKind,
+            failures: item.failures,
+            failure_details: item.failureDetails,
+          })),
+        }
+        : null,
+      maxLines: 15,
+      maxCases: 3,
+    });
+    if (failureDetails) console.log(failureDetails);
+  }
   console.log(`  JSON: ${output}`);
   console.log(`  Markdown: ${markdown}`);
 }
@@ -184,9 +232,9 @@ export function boundedStageReport(kind, report) {
         passed: item?.passed === true,
         assertions: boundedReportNumber(item?.assertions),
         duration_ms: boundedReportNumber(item?.duration_ms),
-        failure_kind: boundedReportEnum(item?.failure_kind, ['assertion', 'test_load', 'test_contract', 'precondition', 'error', 'none'], 'unknown'),
+        failure_kind: boundedReportEnum(item?.failure_kind, ['assertion', 'test_load', 'test_contract', 'compile_error', 'runtime_error', 'precondition', 'error', 'none'], 'unknown'),
         failure_details: (Array.isArray(item?.failure_details) ? item.failure_details : []).slice(0, 3).map((detail) => ({
-          assertion: boundedReportEnum(detail?.assertion, ['fail', 'equal', 'not_equal', 'approx', 'true', 'false', 'greater', 'greater_equal', 'less_equal', 'has_key'], 'unknown'),
+          assertion: boundedReportEnum(detail?.assertion, ['fail', 'equal', 'not_equal', 'approx', 'true', 'false', 'greater', 'greater_equal', 'less_equal', 'has_key', 'test_load', 'test_contract', 'compile_error', 'runtime_error'], 'unknown'),
           expected: boundedReportEvidenceValue(detail?.expected),
           actual: boundedReportEvidenceValue(detail?.actual),
           ...(boundedReportNumber(detail?.epsilon) !== undefined ? { epsilon: detail.epsilon } : {}),

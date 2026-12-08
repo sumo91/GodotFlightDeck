@@ -1,6 +1,8 @@
 extends SceneTree
 
 var tests_root := "res://tests"
+var target_file := ""
+var files_manifest_path := ""
 var report_path := ""
 var filter_text := ""
 var unit_binding: Dictionary = {}
@@ -11,49 +13,146 @@ var total_case_count := 0
 var total_case_count_known := false
 var discovered_case_count := 0
 var current_case: Variant = null
+var _error_logger: Variant = null
 
 func _init() -> void:
 	started_msec = Time.get_ticks_msec()
 	_parse_arguments(OS.get_cmdline_user_args())
 	if report_path.is_empty() or not _valid_unit_binding(unit_binding):
 		printerr("GDECK_UNIT_ERROR A bound report path is required")
-		quit(2)
+		_exit(2)
 		return
 	if str(unit_binding.get("output_path", "")) != report_path:
 		printerr("GDECK_UNIT_ERROR Unit output binding mismatch")
-		quit(2)
+		_exit(2)
 		return
 	# Defer until SceneTree + Autoloads are ready (Godot 4 --script path).
 	call_deferred("_execute_tests")
 
+func _exit(code: int) -> void:
+	_remove_error_logger()
+	quit(code)
+
+func _install_error_logger() -> void:
+	if not ClassDB.class_exists("Logger") or not OS.has_method("add_logger"):
+		return
+	var logger_script := GDScript.new()
+	logger_script.source_code = """extends Logger
+var _mutex := Mutex.new()
+var errors: Array[Dictionary] = []
+
+func _log_error(function: String, file: String, line: int, code: String, rationale: String, _editor_notify: bool, error_type: int, _script_backtraces: Array) -> void:
+	if error_type == 1:
+		return
+	_mutex.lock()
+	if errors.size() < 64:
+		errors.append({
+			"function": function,
+			"file": file,
+			"line": line,
+			"code": code,
+			"rationale": rationale,
+			"error_type": error_type,
+		})
+	_mutex.unlock()
+
+func drain_errors() -> Array[Dictionary]:
+	_mutex.lock()
+	var snapshot := errors.duplicate(true)
+	errors.clear()
+	_mutex.unlock()
+	return snapshot
+"""
+	if logger_script.reload() != OK or not logger_script.can_instantiate():
+		return
+	_error_logger = logger_script.new()
+	if _error_logger != null:
+		OS.call("add_logger", _error_logger)
+
+func _remove_error_logger() -> void:
+	if _error_logger != null and OS.has_method("remove_logger"):
+		OS.call("remove_logger", _error_logger)
+	_error_logger = null
+
+func _drain_logged_errors() -> Array[Dictionary]:
+	if _error_logger == null:
+		return []
+	var drained: Variant = _error_logger.call("drain_errors")
+	if drained is Array:
+		var typed: Array[Dictionary] = []
+		for item in drained:
+			if item is Dictionary:
+				typed.append(item)
+		return typed
+	return []
+
+func _is_compile_logged_error(err: Dictionary) -> bool:
+	var code_text := str(err.get("code", ""))
+	var rationale_text := str(err.get("rationale", ""))
+	return code_text.begins_with("Parse Error:") or code_text.begins_with("Compile Error:") \
+		or rationale_text.begins_with("Parse Error:") or rationale_text.begins_with("Compile Error:")
+
+func _format_logged_error(err: Dictionary) -> String:
+	var code_text := str(err.get("code", "")).strip_edges()
+	var rationale_text := str(err.get("rationale", "")).strip_edges()
+	var detail := rationale_text if not rationale_text.is_empty() else code_text
+	if detail.is_empty():
+		detail = "Godot reported an engine or script error"
+	var file_path := str(err.get("file", "")).strip_edges()
+	var line_number := int(err.get("line", 0))
+	if not file_path.is_empty() and line_number > 0:
+		return "%s (%s:%d)" % [detail, file_path, line_number]
+	return detail
+
+func _load_files_manifest(manifest_path: String) -> Array[String]:
+	var result: Array[String] = []
+	if not FileAccess.file_exists(manifest_path):
+		return result
+	var content := FileAccess.get_file_as_string(manifest_path)
+	for raw_line in content.split("\n"):
+		var cleaned := raw_line.strip_edges()
+		if not cleaned.is_empty():
+			result.append(cleaned)
+	return result
 
 func _execute_tests() -> void:
+	_install_error_logger()
 	var files: Array[String] = []
-	_discover_tests(tests_root, files)
-	files.sort()
+	if not files_manifest_path.is_empty():
+		files = _load_files_manifest(files_manifest_path)
+	elif not target_file.is_empty():
+		files.append(target_file)
+	else:
+		_discover_tests(tests_root, files)
+		files.sort()
+	var plan := _prescan_test_files(files)
 	if not _publish_report(false):
-		quit(6)
+		_exit(6)
 		return
-	for index in range(files.size()):
-		if not _run_test_file(files[index], index == files.size() - 1):
-			quit(6)
+	for entry in plan:
+		if not _run_planned_file(entry):
+			_exit(6)
 			return
 	current_case = null
 	if not _publish_report(true):
-		quit(6)
+		_exit(6)
 		return
 	var failed := cases.filter(func(item: Dictionary): return not bool(item.passed)).size()
 	if failed == 0:
 		print("GDECK_UNIT_PASSED cases=%d" % cases.size())
-		quit(0)
+		_exit(0)
 	else:
 		print("GDECK_UNIT_FAILED failed=%d total=%d" % [failed, cases.size()])
-		quit(5)
+		_exit(5)
 
 func _parse_arguments(args: PackedStringArray) -> void:
 	for argument in args:
 		if argument.begins_with("--tests="):
 			tests_root = argument.trim_prefix("--tests=")
+		elif argument.begins_with("--file="):
+			target_file = argument.trim_prefix("--file=")
+		elif argument.begins_with("--files-manifest="):
+			files_manifest_path = argument.trim_prefix("--files-manifest=")
 		elif argument.begins_with("--report="):
 			report_path = argument.trim_prefix("--report=")
 		elif argument.begins_with("--filter="):
@@ -102,60 +201,147 @@ func _discover_tests(directory_path: String, output: Array[String]) -> void:
 		entry = directory.get_next()
 	directory.list_dir_end()
 
+func _collect_script_method_names(script: Script) -> Dictionary:
+	var seen: Dictionary = {}
+	var current: Script = script
+	while current != null:
+		for method in current.get_script_method_list():
+			var method_name := str(method.get("name", ""))
+			if not method_name.is_empty():
+				seen[method_name] = true
+		current = current.get_base_script()
+	return seen
+
+func _prescan_test_files(files: Array[String]) -> Array[Dictionary]:
+	var plan: Array[Dictionary] = []
+	var planned_total := 0
+	for path in files:
+		_drain_logged_errors()
+		var script = load(path)
+		var load_errors := _drain_logged_errors()
+		if script == null:
+			plan.append({"path": path, "kind": "test_load", "errors": load_errors})
+			planned_total += 1
+			continue
+		if script is GDScript and not script.can_instantiate():
+			plan.append({"path": path, "kind": "compile_error", "errors": load_errors})
+			planned_total += 1
+			continue
+		if not script is Script:
+			plan.append({"path": path, "kind": "test_contract", "errors": load_errors})
+			planned_total += 1
+			continue
+		var all_methods := _collect_script_method_names(script)
+		if not all_methods.has("_begin_test") or not all_methods.has("_result"):
+			plan.append({"path": path, "kind": "test_contract", "errors": load_errors})
+			planned_total += 1
+			continue
+		var methods: Array[String] = []
+		for method_name in all_methods.keys():
+			var name_text := str(method_name)
+			var full_name := "%s::%s" % [path, name_text]
+			if name_text.begins_with("test_") and (filter_text.is_empty() or filter_text in full_name.to_lower()):
+				methods.append(name_text)
+		methods.sort()
+		plan.append({"path": path, "kind": "ok", "script": script, "methods": methods, "errors": load_errors})
+		planned_total += methods.size()
+	discovered_case_count = planned_total
+	total_case_count = planned_total
+	total_case_count_known = true
+	return plan
+
 func _case_progress(ordinal: int) -> Dictionary:
 	return {"ordinal": ordinal, "token": "case-%04d" % ordinal}
 
-func _mark_discovered(count: int, is_last_file: bool) -> void:
-	discovered_case_count += count
-	if is_last_file:
-		total_case_count = discovered_case_count
-		total_case_count_known = true
+func _append_synthetic_failure(path: String, case_name: String, failure_kind: String, default_message: String, logged_errors: Array) -> bool:
+	var ordinal := cases.size() + 1
+	current_case = _case_progress(ordinal)
+	if not _publish_report(false):
+		return false
+	var failures: Array[String] = []
+	var failure_details: Array[Dictionary] = []
+	if logged_errors.is_empty():
+		failures.append(default_message)
+		failure_details.append({"assertion": failure_kind})
+	else:
+		for err in logged_errors:
+			if err is Dictionary:
+				failures.append(_format_logged_error(err))
+				failure_details.append({
+					"assertion": failure_kind,
+					"file": str(err.get("file", "")),
+					"line": int(err.get("line", 0)),
+				})
+	cases.append({
+		"name": case_name,
+		"file": path,
+		"passed": false,
+		"assertions": 0,
+		"failures": failures,
+		"failure_details": failure_details,
+		"failure_kind": failure_kind,
+		"duration_ms": 0,
+	})
+	current_case = null
+	print("GDECK_UNIT_CASE FAIL ordinal=%d" % ordinal)
+	return _publish_report(false)
 
-func _run_test_file(path: String, is_last_file: bool) -> bool:
-	var script = load(path)
-	if script == null:
-		_mark_discovered(1, is_last_file)
-		var ordinal := cases.size() + 1
-		current_case = _case_progress(ordinal)
-		if not _publish_report(false):
-			return false
-		cases.append({"name": path, "file": path, "passed": false, "assertions": 0, "failures": ["Cannot load test script"], "failure_details": [{"assertion": "test_load"}], "failure_kind": "test_load", "duration_ms": 0})
-		current_case = null
-		return _publish_report(false)
+func _run_planned_file(entry: Dictionary) -> bool:
+	var path := str(entry.get("path", ""))
+	var kind := str(entry.get("kind", ""))
+	var load_errors: Array = entry.get("errors", [])
+	if kind == "test_load":
+		return _append_synthetic_failure(path, path, "test_load", "Cannot load test script", load_errors)
+	if kind == "compile_error":
+		return _append_synthetic_failure(path, path, "compile_error", "Test script failed to compile or cannot be instantiated", load_errors)
+	if kind == "test_contract":
+		return _append_synthetic_failure(path, path, "test_contract", "Test script must extend FlightDeckTest", load_errors)
+	var methods: Array = entry.get("methods", [])
+	if methods.is_empty():
+		return true
+	var script: Script = entry.get("script")
+	_drain_logged_errors()
 	var instance = script.new()
+	var init_errors := _drain_logged_errors()
 	if instance == null or not instance.has_method("_begin_test") or not instance.has_method("_result"):
-		_mark_discovered(1, is_last_file)
-		var ordinal := cases.size() + 1
-		current_case = _case_progress(ordinal)
-		if not _publish_report(false):
-			return false
-		cases.append({"name": path, "file": path, "passed": false, "assertions": 0, "failures": ["Test script must extend FlightDeckTest"], "failure_details": [{"assertion": "test_contract"}], "failure_kind": "test_contract", "duration_ms": 0})
-		current_case = null
-		return _publish_report(false)
-	var methods: Array[String] = []
-	for method in instance.get_method_list():
-		var method_name := str(method.get("name", ""))
-		var full_name := "%s::%s" % [path, method_name]
-		if method_name.begins_with("test_") and (filter_text.is_empty() or filter_text in full_name.to_lower()):
-			methods.append(method_name)
-	methods.sort()
-	_mark_discovered(methods.size(), is_last_file)
+		for method_name in methods:
+			if not _append_synthetic_failure(path, str(method_name), "compile_error" if not init_errors.is_empty() else "test_contract", "Test script could not be instantiated", init_errors):
+				return false
+		return true
 	for method_name in methods:
+		var name_text := str(method_name)
 		var ordinal := cases.size() + 1
 		current_case = _case_progress(ordinal)
 		if not _publish_report(false):
 			return false
+		_drain_logged_errors()
 		var case_started := Time.get_ticks_usec()
 		instance._begin_test()
 		if instance.has_method("before_each"):
 			instance.call("before_each")
-		instance.call(method_name)
+		instance.call(name_text)
 		if instance.has_method("after_each"):
 			instance.call("after_each")
+		var logged_errors := _drain_logged_errors()
 		var result: Dictionary = instance._result()
-		result["name"] = method_name
+		result["name"] = name_text
 		result["file"] = path
-		result["failure_kind"] = "none" if bool(result.passed) else "assertion"
+		if not logged_errors.is_empty():
+			result["passed"] = false
+			var has_compile_error := false
+			for err in logged_errors:
+				result["failures"].append(_format_logged_error(err))
+				var err_kind := "compile_error" if _is_compile_logged_error(err) else "runtime_error"
+				if err_kind == "compile_error":
+					has_compile_error = true
+				result["failure_details"].append({
+					"assertion": err_kind,
+					"file": str(err.get("file", "")),
+					"line": int(err.get("line", 0)),
+				})
+			result["failure_kind"] = "compile_error" if has_compile_error else "runtime_error"
+		else:
+			result["failure_kind"] = "none" if bool(result.passed) else "assertion"
 		result["duration_ms"] = float(Time.get_ticks_usec() - case_started) / 1000.0
 		cases.append(result)
 		current_case = null
@@ -178,7 +364,7 @@ func _terminal_report() -> Dictionary:
 	var assertion_count := 0
 	for item in cases:
 		assertion_count += int(item.assertions)
-	return {
+	var report := {
 		"schema_version": 2,
 		"complete": true,
 		"unit_binding": unit_binding,
@@ -196,6 +382,9 @@ func _terminal_report() -> Dictionary:
 		},
 		"cases": cases,
 	}
+	if not target_file.is_empty():
+		report["file"] = target_file
+	return report
 
 func _incomplete_report() -> Dictionary:
 	return {

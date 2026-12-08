@@ -1,9 +1,9 @@
 import { getPiAction, getCliCommand, parseCliArguments } from './commands.mjs';
 
 // Fields that are boolean flags on the CLI.
-const FLAG_FIELDS = new Set(["json", "watch", "apply", "debug", "force", "dry-run"]);
+const FLAG_FIELDS = new Set(["json", "watch", "apply", "debug", "force", "dry-run", "isolate-leaks"]);
 // Fields whose CLI option name differs from the Pi field name.
-const FIELD_OPTION_NAMES = { warmupFrames: "warmup" };
+const FIELD_OPTION_NAMES = { warmupFrames: "warmup", isolateLeaks: "isolate-leaks" };
 // Editor batch handling.
 const BATCH_FIELDS = new Set(["name", "operations", "commit"]);
 

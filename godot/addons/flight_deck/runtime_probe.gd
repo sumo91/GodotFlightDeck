@@ -13,12 +13,17 @@ const DIAGNOSTIC_DEPTH_LIMIT := 4
 const PERFORMANCE_TIMING_SAMPLE_LIMIT := 32
 const PERFORMANCE_SLOWEST_FRAME_LIMIT := 8
 const QUERY_TREE_NODE_LIMIT := 200
+const CHECKPOINT_CAPTURE_LIMIT := 32
 const CaptureAB = preload("res://addons/flight_deck/capture_ab.gd")
 
 var target_frames := -1
 var random_seed_value := 42
 var current_frame := 0
 var capture_path := ""
+var checkpoints_dir := ""
+var checkpoint_captures: Array[Dictionary] = []
+var _pending_checkpoints := 0
+var _checkpoint_sequence := 0
 var capture_ab_root := ""
 var capture_ab_busy := false
 var capture_ab_results: Array[Dictionary] = []
@@ -145,6 +150,102 @@ func state(state_name: String, payload: Dictionary = {}) -> void:
 
 func run_seed() -> int:
 	return random_seed_value
+
+func _sanitize_checkpoint_label(label: String) -> String:
+	var out := ""
+	var prev_underscore := false
+	for index in range(label.length()):
+		var ch := label.substr(index, 1)
+		var code := ch.unicode_at(0)
+		var is_safe := (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or (code >= 97 and code <= 122) or ch == "_" or ch == "-"
+		if is_safe:
+			out += ch
+			prev_underscore = false
+		elif not prev_underscore and not out.is_empty():
+			out += "_"
+			prev_underscore = true
+		if out.length() >= 64:
+			break
+	out = out.trim_suffix("_")
+	return out if not out.is_empty() else "checkpoint"
+
+func _checkpoint_destination_path(sequence_index: int, slug: String) -> String:
+	var file_name := "%02d-%s.png" % [sequence_index, slug]
+	if not checkpoints_dir.is_empty():
+		return checkpoints_dir.path_join(file_name)
+	if not capture_path.is_empty():
+		var stem := capture_path.get_file().get_basename()
+		return capture_path.get_base_dir().path_join("%s--%s" % [stem, file_name])
+	if not report_path.is_empty():
+		var stem := report_path.get_file().get_basename()
+		return report_path.get_base_dir().path_join("%s--%s" % [stem, file_name])
+	return ""
+
+func _save_viewport_png(path: String) -> Error:
+	DirAccess.make_dir_recursive_absolute(path.get_base_dir())
+	var viewport := get_viewport()
+	if viewport == null or viewport.get_texture() == null:
+		return ERR_CANT_CREATE
+	var image := viewport.get_texture().get_image()
+	if image == null:
+		return ERR_CANT_CREATE
+	return image.save_png(path)
+
+## Capture a named viewport screenshot checkpoint into the run report's `captures` array.
+## Awaits RenderingServer.frame_post_draw by default so changes made in the current frame are rendered.
+func capture_checkpoint(label: String, immediate: bool = false) -> Dictionary:
+	if not is_active():
+		return {}
+	var clean_label := label.strip_edges()
+	if clean_label.is_empty():
+		clean_label = "checkpoint_%d" % (_checkpoint_sequence + 1)
+	if checkpoint_captures.size() + _pending_checkpoints >= CHECKPOINT_CAPTURE_LIMIT:
+		push_error("Flight Deck checkpoint capture limit (%d) exceeded: %s" % [CHECKPOINT_CAPTURE_LIMIT, clean_label])
+		exit_code = 2
+		return {"label": clean_label, "frame": current_frame, "path": "", "error": ERR_OUT_OF_MEMORY}
+	_checkpoint_sequence += 1
+	var sequence_index := _checkpoint_sequence
+	var slug := _sanitize_checkpoint_label(clean_label)
+	var dest_path := _checkpoint_destination_path(sequence_index, slug)
+	if dest_path.is_empty():
+		push_error("Flight Deck checkpoint capture requires --gdeck-capture, --gdeck-report, or --gdeck-checkpoints-dir")
+		exit_code = 2
+		return {"label": clean_label, "frame": current_frame, "path": "", "error": ERR_UNCONFIGURED}
+	_pending_checkpoints += 1
+	if not immediate:
+		await RenderingServer.frame_post_draw
+	var captured_frame := current_frame
+	var save_error := _save_viewport_png(dest_path)
+	_pending_checkpoints = maxi(0, _pending_checkpoints - 1)
+	var entry := {
+		"label": clean_label,
+		"frame": captured_frame,
+		"path": dest_path,
+	}
+	if save_error == OK:
+		print("GDECK_CHECKPOINT %s frame=%d path=%s" % [clean_label, captured_frame, dest_path])
+	else:
+		entry["error"] = save_error
+		push_error("Flight Deck could not save checkpoint capture '%s': %s" % [clean_label, dest_path])
+		exit_code = 2
+	checkpoint_captures.append(entry)
+	return entry
+
+## Convenience alias for capture_checkpoint(label, immediate).
+func capture(label: String, immediate: bool = false) -> Dictionary:
+	return await capture_checkpoint(label, immediate)
+
+func start_capture_checkpoint(label: String) -> void:
+	capture_ab_busy = true
+	_run_scenario_checkpoint.call_deferred(label)
+
+func _run_scenario_checkpoint(label: String) -> void:
+	var result: Dictionary = await capture_checkpoint(label)
+	if int(result.get("error", OK)) == OK and not str(result.get("path", "")).is_empty():
+		scenario_runner._complete_step(self)
+	else:
+		scenario_runner._fail("Checkpoint capture failed for label '%s'" % label)
+	capture_ab_busy = false
 
 func start_capture_ab(definition: Variant) -> void:
 	capture_ab_busy = true
@@ -294,6 +395,8 @@ func _parse_arguments(args: PackedStringArray) -> void:
 	for argument in args:
 		if argument.begins_with("--gdeck-capture="):
 			capture_path = argument.trim_prefix("--gdeck-capture=")
+		elif argument.begins_with("--gdeck-checkpoints-dir="):
+			checkpoints_dir = argument.trim_prefix("--gdeck-checkpoints-dir=")
 		elif argument.begins_with("--gdeck-capture-ab-root="):
 			capture_ab_root = argument.trim_prefix("--gdeck-capture-ab-root=")
 		elif argument.begins_with("--gdeck-report="):
@@ -544,16 +647,15 @@ func _performance_timing_fact(fps: float, frame_ms: float, process_ms: float, ph
 	}
 
 func _finish_run() -> void:
+	var wait_guard := 0
+	while _pending_checkpoints > 0 and wait_guard < 16:
+		wait_guard += 1
+		await RenderingServer.frame_post_draw
 	await RenderingServer.frame_post_draw
 	_collect_queries()
 	var capture_error := OK
 	if not capture_path.is_empty():
-		DirAccess.make_dir_recursive_absolute(capture_path.get_base_dir())
-		var image := get_viewport().get_texture().get_image()
-		if image == null:
-			capture_error = ERR_CANT_CREATE
-		else:
-			capture_error = image.save_png(capture_path)
+		capture_error = _save_viewport_png(capture_path)
 		if capture_error == OK:
 			print("GDECK_CAPTURED %s" % capture_path)
 		else:
@@ -596,6 +698,7 @@ func _write_report(capture_error: Error) -> void:
 		"clocks": _clock_report(),
 		"capture": capture_path,
 		"capture_error": capture_error,
+		"captures": checkpoint_captures,
 		"capture_ab": capture_ab_results,
 		"benchmark": benchmark_enabled,
 		"benchmark_window": {

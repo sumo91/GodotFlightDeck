@@ -6,7 +6,7 @@ const RESOURCE_TYPES = ['AudioStreamWAV', 'AudioStreamPlaybackWAV', 'AudioStream
   'AudioStreamPlaybackOggVorbis', 'AudioStreamMP3', 'AudioStreamPlaybackMP3', 'Node', 'Resource'];
 const ISSUES = [
   ['script_error', /\bSCRIPT ERROR:/, 'Godot reported a script error.'],
-  ['resource_leak', /Leaked instance:|resources still in use|ObjectDB instances leaked/, 'Godot reported resources or instances remaining at exit.'],
+  ['resource_leak', /Leaked instance:|resources still in use|ObjectDB instances? (?:was |were )?leaked/, 'Godot reported resources or instances remaining at exit.'],
   ['engine_error', /(?:^|\s)ERROR:/, 'Godot reported an error; inspect the cited captured line.'],
 ];
 const SCRIPT_ERRORS = { parse: 'Godot reported a GDScript parse error.', compile: 'Godot reported a GDScript compile error.' };
@@ -55,7 +55,7 @@ export function diagnosticHints(streams) {
           if (source) firstIssue.source = source;
         }
       }
-      if (/Leaked instance:|resources still in use|ObjectDB instances leaked/.test(value)) {
+      if (/Leaked instance:|resources still in use|ObjectDB instances? (?:was |were )?leaked/.test(value)) {
         for (const type of RESOURCE_TYPES) {
           if (new RegExp(`\\b${type}\\b`).test(value) && !resources.has(type)) resources.set(type, { type, stream, line });
         }
@@ -120,6 +120,91 @@ export function renderDiagnosticText(diagnostics) {
   const issue = safeIssue(diagnostics?.firstIssue);
   if (!issue) return '';
   return `Diagnostic only: ${issue.summary}${issue.source ? ` ${issue.source.path}:${issue.source.line}` : ''} (${issue.stream}:${issue.line})`;
+}
+
+function truncateLine(text, limit = 240) {
+  const normalized = String(text ?? '').replace(/\u001b\[[0-9;]*m/g, '').replace(/\r/g, '').trimEnd();
+  if (normalized.length <= limit) return normalized;
+  return `${normalized.slice(0, Math.max(0, limit - 1))}…`;
+}
+
+// Local CLI convenience only: never serialize raw snippets into structured
+// diagnostics sidecars, verification reports, or MCP evidence payloads.
+export function extractFirstErrorSnippet(streams, { maxContextLines = 2, maxLineLength = 240 } = {}) {
+  if (!streams || typeof streams !== 'object') return null;
+  for (const stream of ['stderr', 'stdout']) {
+    const raw = String(streams[stream] ?? '');
+    if (!raw) continue;
+    const rawLines = raw.split('\n');
+    for (let index = 0; index < rawLines.length; index += 1) {
+      const cleaned = rawLines[index].replace(/\u001b\[[0-9;]*m/g, '').replace(/\r$/, '');
+      const matched = ISSUES.find(([, pattern]) => pattern.test(cleaned));
+      if (!matched) continue;
+      const lines = [truncateLine(cleaned.trim(), maxLineLength)];
+      for (let offset = 1; offset <= maxContextLines && index + offset < rawLines.length; offset += 1) {
+        const next = rawLines[index + offset].replace(/\u001b\[[0-9;]*m/g, '').replace(/\r$/, '');
+        const trimmed = next.trim();
+        if (!trimmed) break;
+        const isContext = /^\s*(?:at:|GDScript backtrace|\[\d+\]|Leaked instance:|ObjectDB|WARNING:|ERROR:)/.test(next)
+          || /^\s{2,}/.test(next);
+        if (!isContext) break;
+        lines.push(truncateLine(trimmed, maxLineLength));
+      }
+      return { stream, line: index + 1, category: matched[0], lines };
+    }
+  }
+  return null;
+}
+
+function formatAssertionDetail(detail) {
+  if (!detail || typeof detail !== 'object') return '';
+  const parts = [];
+  if (typeof detail.assertion === 'string' && detail.assertion) parts.push(`assertion=${detail.assertion}`);
+  if (detail.expected !== undefined && detail.expected !== null) parts.push(`expected=${JSON.stringify(detail.expected)}`);
+  if (detail.actual !== undefined && detail.actual !== null) parts.push(`actual=${JSON.stringify(detail.actual)}`);
+  if (typeof detail.file === 'string' && detail.file) {
+    parts.push(`at=${detail.file}${Number.isInteger(detail.line) && detail.line > 0 ? `:${detail.line}` : ''}`);
+  }
+  return parts.join(' ');
+}
+
+export function renderCliFailureSummary({ streams = null, report = null, maxLines = 15, maxCases = 3 } = {}) {
+  const lines = [];
+  const pushLine = (line) => {
+    if (lines.length < maxLines) lines.push(line);
+  };
+  const snippet = extractFirstErrorSnippet(streams);
+  if (snippet && snippet.lines.length > 0) {
+    pushLine(`  First error (${snippet.stream}:${snippet.line}):`);
+    for (const item of snippet.lines) pushLine(`    ${item}`);
+  }
+  const cases = Array.isArray(report?.cases) ? report.cases : Array.isArray(report) ? report : [];
+  const failed = cases.filter((item) => item && item.passed === false);
+  if (failed.length > 0) {
+    const shown = failed.slice(0, maxCases);
+    pushLine(`  Failed cases (showing ${shown.length} of ${failed.length}):`);
+    for (const item of shown) {
+      const file = typeof item.file === 'string' && item.file ? `${item.file}::` : '';
+      const name = typeof item.name === 'string' && item.name ? item.name : '(unnamed)';
+      const label = file && name.startsWith(item.file) ? name : `${file}${name}`;
+      const kind = typeof item.failure_kind === 'string' && item.failure_kind && item.failure_kind !== 'none'
+        ? ` [${item.failure_kind}]`
+        : '';
+      pushLine(`    - ${truncateLine(label, 200)}${kind}`);
+      const messages = Array.isArray(item.failures) && item.failures.length > 0
+        ? item.failures.slice(0, 2).map((msg) => truncateLine(String(msg).trim(), 220))
+        : (Array.isArray(item.failure_details) ? item.failure_details : [])
+          .slice(0, 2)
+          .map(formatAssertionDetail)
+          .filter(Boolean)
+          .map((msg) => truncateLine(msg, 220));
+      for (const message of messages) pushLine(`        ${message}`);
+    }
+    if (failed.length > maxCases) {
+      pushLine(`    ... and ${failed.length - maxCases} more failed case(s)`);
+    }
+  }
+  return lines.join('\n');
 }
 
 export function assertionCompletion(kind, report) {
