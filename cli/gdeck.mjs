@@ -12,7 +12,7 @@ import { projectVerificationJournalSeal } from './evidence-journal.mjs';
 import { publishInternalStageOutcome, runProcess, setInternalStageOutcomeSink, timeoutMilliseconds } from './execution.mjs';
 import { createLifecycleTemporaryDirectory, lifecycleRegistryEvent, makeVerificationTreeWritable, privateLifecycleRegistry, removeLifecycleTemporaryDirectory } from './lifecycle-resources.mjs';
 import { renderVerificationProgress, startVerificationProgressObserver } from './progress-observer.mjs';
-import { configPath, defaultConfig, findGodot, isProjectDirectory, loadConfig, projectAndProfile, resolveProject } from './project-config.mjs';
+import { configPath, defaultConfig, findAvailableEditorPort, findGodot, isProjectDirectory, loadConfig, projectAndProfile, resolveProject } from './project-config.mjs';
 import { releaseManifestPath, writeReleaseManifest } from './release-manifest.mjs';
 import { ResultClassificationError, buildResultEnvelope, renderResultEnvelopeText } from './result-envelope.mjs';
 import { withRuntimeClockMetadata } from './runtime-clock.mjs';
@@ -450,7 +450,9 @@ function initProject(projectCandidate) {
     const path = configPath(project);
     assertWritePrecondition(path);
     if (!existsSync(path)) {
-      writeFileAtomic(path, `${JSON.stringify(defaultConfig(), null, 2)}\n`);
+      const config = defaultConfig();
+      config.editorBridge.port = findAvailableEditorPort(project);
+      writeFileAtomic(path, `${JSON.stringify(config, null, 2)}\n`);
       recordWrite(path);
     } else {
       const existingConfig = JSON.parse(readFileSync(path, 'utf8'));
@@ -2294,6 +2296,10 @@ function scenarioFile(project, candidate) {
 
 async function runScenario(positional, options, internalStage = null) {
   if (positional.length === 0) throw new Error('Scenario name or JSON file is required.');
+  if (internalStage === null && positional.length >= 2
+    && isProjectDirectory(positional[0]) && !isProjectDirectory(positional[1])) {
+    throw new Error(`Not a Godot project: ${resolve(positional[1])}. Usage: gdeck scenario <name|file> [project] (arguments look swapped: put the scenario name before the project path)`);
+  }
   const runtime = internalStage?.stage.runtime;
   const project = internalStage?.plan.project ?? resolveProject(positional[1] ?? process.cwd());
   const executionProject = verificationExecutionProject(internalStage) ?? project;

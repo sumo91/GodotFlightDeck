@@ -1,6 +1,6 @@
 import { TOOL_VERSION } from './tool-context.mjs';
-import { accessSync, constants as fsConstants, existsSync, readFileSync, statSync } from 'node:fs';
-import { delimiter, isAbsolute, join, resolve } from 'node:path';
+import { accessSync, constants as fsConstants, existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 
 export function isProjectDirectory(candidate) {
   if (!candidate) return false;
@@ -29,6 +29,29 @@ export function projectAndProfile(positional) {
 
 export function configPath(project) {
   return join(project, '.gdeck', 'config.json');
+}
+
+export function findAvailableEditorPort(project, startPort = 47835) {
+  project = resolve(project);
+  const parent = dirname(project);
+  const occupied = new Set();
+  let entries = [];
+  try {
+    entries = readdirSync(parent, { withFileTypes: true });
+  } catch {
+    return startPort;
+  }
+  for (const entry of entries) {
+    const sibling = resolve(parent, entry.name);
+    if (!entry.isDirectory() || entry.isSymbolicLink() || sibling === project) continue;
+    try {
+      const port = JSON.parse(readFileSync(configPath(sibling), 'utf8'))?.editorBridge?.port;
+      if (Number.isInteger(port) && port >= 1 && port <= 65535) occupied.add(port);
+    } catch { /* Missing, unreadable, or malformed sibling configs do not reserve a port. */ }
+  }
+  let port = startPort;
+  while (occupied.has(port) && port < 65535) port += 1;
+  return port;
 }
 
 export function defaultConfig() {

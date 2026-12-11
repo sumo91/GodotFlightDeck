@@ -206,7 +206,8 @@ function namespaceObservation(path, invocationIdentity, outputPath, cleanupInvoc
   const bytes = inventoryBytes(entries);
   const ownerPath = join(path, 'owner.json');
   const owner = existsSync(ownerPath) ? lockOwner(ownerPath) : null;
-  const ageMs = Math.max(0, Date.now() - lstatSync(path).mtimeMs);
+  const mtimeMs = lstatSync(path).mtimeMs;
+  const ageMs = Math.max(0, Date.now() - mtimeMs);
   const journalPath = join(path, 'journal');
   const seal = existsSync(journalPath) ? projectVerificationJournalSeal(journalPath) : { seal: 'unverifiable' };
   const observed = existsSync(journalPath) ? readVerificationJournal(journalPath) : null;
@@ -216,7 +217,8 @@ function namespaceObservation(path, invocationIdentity, outputPath, cleanupInvoc
   else if (seal.seal === 'sealed' && ageMs >= SEALED_MAX_AGE_MS) reason = 'expired_sealed';
   else if (seal.seal === 'incomplete' && ageMs >= INCOMPLETE_MAX_AGE_MS && owner && !ownerIsLive(owner)) reason = 'expired_incomplete';
   return {
-    path, invocationIdentity, entries, bytes,
+    path, invocationIdentity, entries, bytes, mtimeMs,
+    rollingEligible: seal.seal === 'sealed' && !(owner && ownerIsLive(owner)),
     eligible: reason ? candidateForNamespace(path, invocationIdentity, reason, cleanupInvocationIdentity, entries) : null,
   };
 }
@@ -335,6 +337,7 @@ export function resolveEvidenceRetention(planIdentity, options = {}) {
   let namespaceCount = 0;
   let totalBytes = 0;
   const eligible = [];
+  const remainingSealed = [];
   const rootEntries = readdirSync(evidenceRoot, { withFileTypes: true });
   if (rootEntries.length > MAX_RETENTION_ROOT_ENTRIES) throw new Error('Verification evidence retention root entry limit exceeded');
   for (const outputEntry of rootEntries.sort((left, right) => left.name.localeCompare(right.name))) {
@@ -372,20 +375,32 @@ export function resolveEvidenceRetention(planIdentity, options = {}) {
       if (!observation.entries) throw new Error('Verification evidence namespace cannot be safely inventoried');
       totalBytes += observation.bytes;
       if (observation.eligible) eligible.push(observation.eligible);
+      else if (observation.rollingEligible) remainingSealed.push(observation);
     }
   }
   eligible.sort((left, right) => left.path.localeCompare(right.path));
   candidates.push(...eligible);
-  const removedNamespaces = candidates.filter((candidate) => candidate.kind === 'namespace').length;
-  const removedBytes = candidates.filter((candidate) => candidate.kind === 'namespace')
+  let removedNamespaces = candidates.filter((candidate) => candidate.kind === 'namespace').length;
+  let removedBytes = candidates.filter((candidate) => candidate.kind === 'namespace')
     .reduce((total, candidate) => total + inventoryBytes(candidate.entries), 0);
   if (Buffer.byteLength(canonicalEvidenceJson(candidates)) > MAX_RETENTION_MANIFEST_BYTES) {
     throw new Error('Verification evidence retention candidates cannot be safely bounded');
   }
-  if (namespaceCount - removedNamespaces + 1 > RETENTION_MAX_NAMESPACES
-    || totalBytes - removedBytes + RETENTION_INVOCATION_RESERVE_BYTES > RETENTION_MAX_BYTES) {
-    throw new Error('Verification evidence retention quota cannot be safely reclaimed');
+  const exceedsQuota = () => namespaceCount - removedNamespaces + 1 > RETENTION_MAX_NAMESPACES
+    || totalBytes - removedBytes + RETENTION_INVOCATION_RESERVE_BYTES > RETENTION_MAX_BYTES;
+  remainingSealed.sort((left, right) => left.mtimeMs - right.mtimeMs || left.path.localeCompare(right.path));
+  for (const observation of remainingSealed) {
+    if (!exceedsQuota()) break;
+    const candidate = candidateForNamespace(
+      observation.path, observation.invocationIdentity, 'rolling_sealed_quota', planIdentity.invocationIdentity, observation.entries,
+    );
+    if (candidates.length + 1 > RETENTION_MAX_NAMESPACES + 1
+      || Buffer.byteLength(canonicalEvidenceJson([...candidates, candidate])) > MAX_RETENTION_MANIFEST_BYTES) break;
+    candidates.push(candidate);
+    removedNamespaces += 1;
+    removedBytes += observation.bytes;
   }
+  if (exceedsQuota()) throw new Error('Verification evidence retention quota cannot be safely reclaimed');
   return candidates;
 }
 
@@ -415,7 +430,9 @@ export function applyEvidenceRetention(plan) {
   const validationBudget = { entries: 0, bytes: 0 };
   for (const candidate of candidates) {
     validateCandidateIdentity(candidate, evidenceRoot, false, plan.invocationIdentity, plan.evidenceBinding.ownerPath, validationBudget);
-    withPinnedDirectory(dirname(candidate.path), () => {
+    const parent = dirname(candidate.path);
+    const parentIdentity = lstatSync(parent);
+    withPinnedDirectory(parent, () => {
       const target = resolve(candidate.path);
       const quarantine = resolve(candidate.quarantinePath);
       if (candidate.alreadyQuarantined) {
@@ -462,5 +479,19 @@ export function applyEvidenceRetention(plan) {
       }
       if (existsSync(target)) throw new Error('Retention namespace replacement appeared during cleanup');
     });
+    const currentOutputRoot = plan.evidenceBinding?.namespacePath
+      ? resolve(dirname(plan.evidenceBinding.namespacePath))
+      : resolve(dirname(dirname(plan.evidenceBinding.ownerPath)));
+    if (candidate.kind === 'namespace' && resolve(dirname(parent)) === resolve(evidenceRoot)
+      && OUTPUT_TOKEN_PATTERN.test(basename(parent)) && resolve(parent) !== currentOutputRoot) {
+      withPinnedDirectory(evidenceRoot, () => {
+        const metadata = lstatSync(parent);
+        if (metadata.dev !== parentIdentity.dev || metadata.ino !== parentIdentity.ino
+          || !metadata.isDirectory() || metadata.isSymbolicLink()) {
+          throw new Error('Retention output directory identity changed before deletion');
+        }
+        if (readdirSync(parent).length === 0) rmdirSync(parent);
+      });
+    }
   }
 }

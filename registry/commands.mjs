@@ -213,7 +213,12 @@ export function allowedCliOptions(commandName, positionalValues = []) {
 export function parseCliArguments(argv) {
   const aliases = { '--help': 'help', '-h': 'help', '--version': 'version', '-v': 'version' };
   let commandName = aliases[argv[0]] ?? argv[0] ?? 'help';
-  if (!getCliCommand(commandName)) throw new Error(`Unknown command: ${commandName}`);
+  if (!getCliCommand(commandName)) {
+    if (commandName === 'native-smoke') {
+      throw new Error("Unknown command: native-smoke (native smoke runs via exports.nativeSmoke during 'gdeck export' or 'gdeck verify'; run 'gdeck help' to list commands)");
+    }
+    throw new Error(`Unknown command: ${commandName}`);
+  }
   const parsed = { command: commandName, positional: [], passthrough: [], options: {} };
   let endOfOptions = false;
   for (let index = 1; index < argv.length; index += 1) {

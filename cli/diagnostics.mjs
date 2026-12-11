@@ -177,6 +177,9 @@ export function renderCliFailureSummary({ streams = null, report = null, maxLine
   if (snippet && snippet.lines.length > 0) {
     pushLine(`  First error (${snippet.stream}:${snippet.line}):`);
     for (const item of snippet.lines) pushLine(`    ${item}`);
+    if (snippet.lines[0].includes('res://.gdeck/')) {
+      pushLine('Hint: gdeck verify executes inside a frozen snapshot without res://.gdeck/; write fixture captures to user:// or probe.capture_checkpoint().');
+    }
   }
   const cases = Array.isArray(report?.cases) ? report.cases : Array.isArray(report) ? report : [];
   const failed = cases.filter((item) => item && item.passed === false);
